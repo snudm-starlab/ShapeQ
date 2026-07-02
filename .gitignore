@@ -10,6 +10,7 @@ src/__pycache__
 src/DevOps
 src/outputs
 src/scripts/_legacy
+src/data_generate/generated_images
 
 # Byte-compiled / optimized / DLL files
 __pycache__/
