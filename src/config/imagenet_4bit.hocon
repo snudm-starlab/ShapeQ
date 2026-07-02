@@ -1,0 +1,48 @@
+#  ------------ General options ----------------------------------------
+model_name = resnet18
+generateDataPath = "/root/kadap/MyDisk/tools/ide/SynQ/img_resnet18_imagenet_4/resnet18_refined_gaussian_hardsample_beta1.0_gamma0.0_group"
+generateLabelPath = "/root/kadap/MyDisk/tools/ide/SynQ/img_resnet18_imagenet_4/resnet18_labels_hardsample_beta1.0_gamma0.0_group"
+dataPath = "/root/kadap/MyDisk/tools/ide/data/01_imagenet"
+dataset = "imagenet"
+
+# ------------- Data options -------------------------------------------
+nThreads = 32
+
+# ---------- Optimization options --------------------------------------
+nEpochs = 100  # ImageNet은 더 많은 에폭 필요
+batchSize = 128  # H100: 64-128
+momentum = 0.9
+weightDecay = 1e-4
+opt_type = "SGD"
+
+lr_S = 0.0001  # Student model learning rate
+lrPolicy_S = "multi_step"
+step_S = [30, 50, 70]  # ImageNet용 step
+decayRate_S = 0.1
+
+# ---------- Model options ---------------------------------------------
+nClasses = 1000  # ImageNet 클래스 수
+
+# ---------- Quantization options ---------------------------------------------
+qw = 4  # Weight bit-width (W4)
+qa = 4  # Activation bit-width (A4)
+
+# ----------KD options ---------------------------------------------
+temperature = 20
+alpha = 20
+
+# ----------Generator options ---------------------------------------------
+latent_dim = 100
+img_size = 224  # ImageNet: 224x224
+channels = 3
+
+lr_G = 0.001
+lrPolicy_G = "multi_step"
+step_G = [30, 50, 70]
+decayRate_G = 0.1
+b1 = 0.5
+b2 = 0.999
+
+# ----------- parameter --------------------------------------
+lam = 2000  # ImageNet은 클래스가 많으므로 lam 증가
+eps = 0.01

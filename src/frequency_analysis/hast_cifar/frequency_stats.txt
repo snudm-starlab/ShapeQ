@@ -1,0 +1,2 @@
+Method	LF_Ratio	DC_Power	HF_LF_Ratio
+hast_cifar100	0.342436	2.546828e-01	0.640084

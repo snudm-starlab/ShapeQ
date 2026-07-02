@@ -1,0 +1,48 @@
+#  ------------ General options ----------------------------------------
+model_name = resnet20_cifar100
+generateDataPath = "/root/kadap/MyDisk/tools/ide/SynQ/img_resnet20_cifar100/resnet20_cifar100_refined_gaussian_hardsample_beta1.0_gamma0.0_group"
+generateLabelPath = "/root/kadap/MyDisk/tools/ide/SynQ/img_resnet20_cifar100/resnet20_cifar100_labels_hardsample_beta1.0_gamma0.0_group"
+dataPath = "/root/kadap/MyDisk/tools/ide/data/00_cifar100"
+dataset = "cifar100"
+
+# ------------- Data options -------------------------------------------
+nThreads = 8
+
+# ---------- Optimization options --------------------------------------
+nEpochs = 101  # CIFAR는 50 에폭이면 충분
+batchSize = 64  # H100: 64-128
+momentum = 0.9
+weightDecay = 1e-4
+opt_type = "SGD"
+
+lr_S = 0.0001  # Student model learning rate
+lrPolicy_S = "multi_step"
+step_S = [20, 35, 45]
+decayRate_S = 0.1
+
+# ---------- Model options ---------------------------------------------
+nClasses = 100
+
+# ---------- Quantization options ---------------------------------------------
+qw = 4  # Weight bit-width (W4)
+qa = 4  # Activation bit-width (A4)
+
+# ----------KD options ---------------------------------------------
+temperature = 20
+alpha = 20
+
+# ----------Generator options ---------------------------------------------
+latent_dim = 100
+img_size = 32  # CIFAR: 32x32
+channels = 3
+
+lr_G = 0.001
+lrPolicy_G = "multi_step"
+step_G = [20, 35, 45]
+decayRate_G = 0.1
+b1 = 0.5
+b2 = 0.999
+
+# ----------- parameter --------------------------------------
+lam = 1000
+eps = 0.01
