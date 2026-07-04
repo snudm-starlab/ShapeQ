@@ -150,6 +150,9 @@ def parse_args():
                              'erasing run에서는 erased 이미지/mask도 함께 저장')
     parser.add_argument('--cam_vis_alpha', type=float, default=0.5,
                         help='CAM overlay blend 비율 (기본값: 0.5)')
+    parser.add_argument('--save_erased_cam', action='store_true',
+                        help='erase 전/후 이미지의 CAM overlay를 둘 다 저장 '
+                             '(--save_cam_vis + erasing 활성 시)')
 
     args = parser.parse_args()
 

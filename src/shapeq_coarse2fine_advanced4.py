@@ -1230,11 +1230,51 @@ class CoarseToFineGenerator:
         b = torch.clamp(1.5 - torch.abs(4.0 * c - 1.0), 0.0, 1.0)
         return torch.cat([r, g, b], dim=1)  # [B,3,H,W]
 
+    def _compute_cam_overlay(self, image, labels, alpha):
+        """주어진 이미지에 대해 clean forward로 CAM을 구해 overlay/heat를 만든다.
+
+        Args:
+            image: [B,3,H,W] teacher 입력 (정규화 공간)
+            labels: [B]
+            alpha: overlay blend 비율
+        Returns:
+            overlay: [B,3,H,W] cpu [0,1]  (이미지 위 CAM overlay)
+            heat:    [B,3,H,W] cpu [0,1]  (CAM heatmap 단독)
+            entropy: float                (CAM spatial entropy, 활성 퍼짐 정도)
+        """
+        self.bn_matcher.enabled = False        # BN 통계 수집 방지
+        with torch.no_grad():
+            _ = self.teacher_model(image)                  # hook이 _cam_features 채움
+            cam = self._get_cam_heatmap(labels)            # [B, hf, wf] (relu됨)
+
+            B = cam.shape[0]
+            cam_flat = cam.view(B, -1)
+            # 활성 퍼짐 정도(entropy): 확률분포로 보고 -sum(p log p)
+            prob = cam_flat / (cam_flat.sum(dim=1, keepdim=True) + 1e-8)
+            entropy = -(prob * torch.log(prob + 1e-8)).sum(dim=1).mean().item()
+            # 시각화용 per-image min-max 정규화 [0,1]
+            cmin = cam_flat.min(dim=1, keepdim=True).values
+            cmax = cam_flat.max(dim=1, keepdim=True).values
+            cam_norm = ((cam_flat - cmin) / (cmax - cmin + 1e-8)).view_as(cam)
+            cam_up = F.interpolate(
+                cam_norm.unsqueeze(1), size=image.shape[-1],
+                mode='bilinear', align_corners=False
+            ).squeeze(1)  # [B, H, W]
+        self.bn_matcher.enabled = True
+
+        image_vis = self._normalize_for_save(image)        # [B,3,H,W] cpu [0,1]
+        heat = self._colorize_cam(cam_up).cpu()            # [B,3,H,W]
+        overlay = ((1.0 - alpha) * image_vis + alpha * heat).clamp(0, 1)
+        return overlay, heat, entropy
+
     def _save_cam_visualization(self, latent, labels, stage_idx, resolution,
                                 iteration):
         """clean forward의 CAM heatmap을 현재 이미지 위에 overlay하여 저장.
 
         erasing run에서는 직전 step에 가린 erased 이미지/mask도 함께 저장한다.
+        --save_erased_cam이 켜져 있으면, erase '전' 이미지의 CAM과 erase '후'
+        (가린) 이미지의 CAM을 둘 다 저장하여, erase가 모델 attention을 어떻게
+        바꾸는지 직접 비교할 수 있게 한다.
         두 run(no-erase / erase)을 동일 파일명으로 떨어뜨려 나란히 비교한다.
         """
         args = self.args
@@ -1243,32 +1283,12 @@ class CoarseToFineGenerator:
             f'stage{stage_idx}_{resolution}x{resolution}', 'cam'
         )
         os.makedirs(cam_dir, exist_ok=True)
+        alpha = getattr(args, 'cam_vis_alpha', 0.5)
 
-        # clean forward로 CAM feature를 채운다 (BN 통계 수집은 비활성화)
-        self.bn_matcher.enabled = False
+        # (1) erase 전: clean 이미지의 CAM overlay
         with torch.no_grad():
             image = self._latent_to_image(latent)
-            _ = self.teacher_model(image)              # hook이 _cam_features 채움
-            cam = self._get_cam_heatmap(labels)        # [B, hf, wf]
-
-            # per-image min-max 정규화 [0,1]
-            B = cam.shape[0]
-            cam_flat = cam.view(B, -1)
-            cmin = cam_flat.min(dim=1, keepdim=True).values
-            cmax = cam_flat.max(dim=1, keepdim=True).values
-            cam_norm = ((cam_flat - cmin) / (cmax - cmin + 1e-8)).view_as(cam)
-
-            cam_up = F.interpolate(
-                cam_norm.unsqueeze(1), size=image.shape[-1],
-                mode='bilinear', align_corners=False
-            ).squeeze(1)  # [B, H, W]
-        self.bn_matcher.enabled = True
-
-        image_vis = self._normalize_for_save(image)            # [B,3,H,W] cpu [0,1]
-        heat = self._colorize_cam(cam_up).cpu()                # [B,3,H,W]
-        alpha = getattr(args, 'cam_vis_alpha', 0.5)
-        overlay = ((1.0 - alpha) * image_vis + alpha * heat).clamp(0, 1)
-
+        overlay, heat, ent_clean = self._compute_cam_overlay(image, labels, alpha)
         save_image(overlay, os.path.join(cam_dir, f'camoverlay_iter{iteration:05d}.png'),
                    nrow=8, padding=2)
         save_image(heat, os.path.join(cam_dir, f'camheat_iter{iteration:05d}.png'),
@@ -1277,6 +1297,7 @@ class CoarseToFineGenerator:
         # erasing run: 직전 step에 가린 이미지 / mask 저장
         erased = self._last_erased_image
         mask = self._last_erase_mask
+        ent_erased = None
         if erased is not None and mask is not None:
             erased_vis = self._normalize_for_save(erased)
             save_image(erased_vis, os.path.join(cam_dir, f'erased_iter{iteration:05d}.png'),
@@ -1286,8 +1307,21 @@ class CoarseToFineGenerator:
             save_image(mask_vis, os.path.join(cam_dir, f'mask_iter{iteration:05d}.png'),
                        nrow=8, padding=2)
 
-        print(f"  -> CAM 시각화 저장: {cam_dir}/iter{iteration:05d} "
-              f"(CAM entropy H={getattr(self, '_last_cam_entropy', 0.0):.3f})")
+            # (2) erase 후: 가린 이미지의 CAM overlay (토글: --save_erased_cam)
+            if getattr(args, 'save_erased_cam', False):
+                e_overlay, e_heat, ent_erased = self._compute_cam_overlay(
+                    erased, labels, alpha)
+                save_image(e_overlay,
+                           os.path.join(cam_dir, f'erased_camoverlay_iter{iteration:05d}.png'),
+                           nrow=8, padding=2)
+                save_image(e_heat,
+                           os.path.join(cam_dir, f'erased_camheat_iter{iteration:05d}.png'),
+                           nrow=8, padding=2)
+
+        ent_msg = f"H_clean={ent_clean:.3f}"
+        if ent_erased is not None:
+            ent_msg += f", H_erased={ent_erased:.3f}"
+        print(f"  -> CAM 시각화 저장: {cam_dir}/iter{iteration:05d} ({ent_msg})")
 
     def _save_final_results(self, latent, labels, batch_idx=0):
         """최종 합성 이미지를 저장."""
@@ -1486,6 +1520,10 @@ def parse_args():
     parser.add_argument('--cam_vis_alpha', type=float, default=0.5,
                         help='CAM overlay blend 비율 (기본값: 0.5). '
                              '1에 가까울수록 heatmap이 진하게 표시됨')
+    parser.add_argument('--save_erased_cam', action='store_true',
+                        help='erasing run에서 erase 전(clean)/후(erased) 이미지의 '
+                             'CAM overlay를 둘 다 저장. erase가 모델 attention을 '
+                             '어떻게 바꾸는지 비교용. --save_cam_vis와 함께 사용')
 
     return parser.parse_args()
 
