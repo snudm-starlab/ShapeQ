@@ -1,0 +1,8 @@
+# Fine-tune sweep: d_zero axis only.
+# All other hp fixed at baseline (lambda_ce=1.0, lambda_cam=8, lambda_pert=0.3, tau_selce=0.50).
+# Probes whether d_zero=8 is a local optimum (alpha) or whether larger d_zero helps (beta).
+# Tab-separated. Lines starting with # are skipped.
+# name	lambda_ce	lambda_cam	lambda_pert	d_zero	tau_selce
+d10	1.0	8	0.3	10	0.50
+d12	1.0	8	0.3	12	0.50
+d16	1.0	8	0.3	16	0.50

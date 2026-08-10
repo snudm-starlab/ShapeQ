@@ -1,7 +1,7 @@
 #  ------------ General options ----------------------------------------
 model_name = resnet18
-generateDataPath = "/root/kadap/MyDisk/tools/ide/SynQ/img_resnet18_imagenet_4/resnet18_refined_gaussian_hardsample_beta1.0_gamma0.0_group"
-generateLabelPath = "/root/kadap/MyDisk/tools/ide/SynQ/img_resnet18_imagenet_4/resnet18_labels_hardsample_beta1.0_gamma0.0_group"
+generateDataPath = "/root/kadap/MyDisk/tools/ide/SynQ/img_resnet18_imagenet_3/resnet18_refined_gaussian_hardsample_beta0.1_gamma0.5_group"
+generateLabelPath = "/root/kadap/MyDisk/tools/ide/SynQ/img_resnet18_imagenet_3/resnet18_labels_hardsample_beta0.1_gamma0.5_group"
 dataPath = "/root/kadap/MyDisk/tools/ide/data/01_imagenet"
 dataset = "imagenet"
 

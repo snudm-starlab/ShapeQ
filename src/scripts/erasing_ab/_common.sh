@@ -21,15 +21,15 @@ MODEL="${MODEL:-resnet50}"
 DATASET="${DATASET:-imagenet}"
 
 # ---- 실험 통제 변수 ---------------------------------------------------------
-TARGET_CLASS="${TARGET_CLASS:-7}"   # ImageNet 281 = tabby cat (눈이 뚜렷 → erasing 효과 관찰 용이)
-BATCH="${BATCH:-128}"                    # 같은 클래스 8장을 grid로 보며 경향성 확인
-TOTAL="${TOTAL:-128}"                    # 1 batch
+TARGET_CLASS="${TARGET_CLASS:-281}"   # ImageNet 281 = tabby cat (눈이 뚜렷 → erasing 효과 관찰 용이)
+BATCH="${BATCH:-8}"                    # 같은 클래스 8장을 grid로 보며 경향성 확인
+TOTAL="${TOTAL:-8}"                    # 1 batch
 SEED="${SEED:-0}"                      # 두 run 동일 seed → 초기 latent/jitter 동일
 
 # ---- stage 모드 -------------------------------------------------------------
 # STAGE_MODE=twostage  : coarse 1 + fine 1 (COARSE_RES/COARSE_ITERS/FINE_ITERS)
 # STAGE_MODE=multistage: N-stage (RESOLUTIONS/ITERS_PER_STAGE, CSV)
-STAGE_MODE="${STAGE_MODE:-multistage}"
+STAGE_MODE="${STAGE_MODE:-twostage}"
 
 # ---- stage / iteration : twostage용 -----------------------------------------
 COARSE_RES="${COARSE_RES:-56}"
@@ -55,7 +55,7 @@ E_EDGE="${E_EDGE:-8.7}"
 
 # erasing 관련 (with_erase run에서만 --use_cam_erasing로 활성화)
 L_ERASE="${L_ERASE:-0.1}"
-R_ERASE="${R_ERASE:-0.1}"
+R_ERASE="${R_ERASE:-0.5}"
 
 # ---- shape shuffle ----------------------------------------------------------
 # 기본 OFF: erasing의 "순수" 효과를 보기 위해 다른 completeness 유도 loss를 끈다.

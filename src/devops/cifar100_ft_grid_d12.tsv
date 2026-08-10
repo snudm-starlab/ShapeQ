@@ -1,0 +1,9 @@
+# Fine-tune sweep at new operating point d_zero=12 (current best 66.13%).
+# Re-tests axes that were flat at d_zero=8 — hp interaction may surface now.
+# Tab-separated. Lines starting with # are skipped.
+# name	lambda_ce	lambda_cam	lambda_pert	d_zero	tau_selce
+d12_cam4	1.0	4	0.3	12	0.50
+d12_cam12	1.0	12	0.3	12	0.50
+d12_ce20	2.0	8	0.3	12	0.50
+d12_tau06	1.0	8	0.3	12	0.60
+d12_pert05	1.0	8	0.5	12	0.50

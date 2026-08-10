@@ -1,0 +1,8 @@
+# Gen-side sweep: L_SHAPE axis (ShapeQ signature loss, never tested yet).
+# Each row generates a fresh synthetic set then runs fine-tune at d_zero=12
+# (the discovered best operating point).
+# Tab-separated. Lines starting with # are skipped.
+# name	L_SHAPE
+ls01	0.1
+ls06	0.6
+ls10	1.0

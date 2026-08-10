@@ -1,15 +1,17 @@
 #  ------------ General options ----------------------------------------
 model_name = resnet20_cifar100
-generateDataPath = "/root/kadap/MyDisk/tools/ide/SynQ/img_resnet20_cifar100/resnet20_cifar100_refined_gaussian_hardsample_beta1.0_gamma0.0_group"
-generateLabelPath = "/root/kadap/MyDisk/tools/ide/SynQ/img_resnet20_cifar100/resnet20_cifar100_labels_hardsample_beta1.0_gamma0.0_group"
-dataPath = "/root/kadap/MyDisk/tools/ide/data/00_cifar100"
+# [수정 필요] 생성된 이미지 경로에 맞게 수정
+generateDataPath = "../img_resnet20_cifar100/resnet20_cifar100_refined_gaussian_hardsample_beta1.0_gamma0.0_group"
+generateLabelPath = "../img_resnet20_cifar100/resnet20_cifar100_labels_hardsample_beta1.0_gamma0.0_group"
+# [수정 필요] CIFAR100 데이터셋 경로 (테스트용)
+dataPath = "/path/to/cifar100/"
 dataset = "cifar100"
 
 # ------------- Data options -------------------------------------------
 nThreads = 8
 
 # ---------- Optimization options --------------------------------------
-nEpochs = 101  # CIFAR는 50 에폭이면 충분
+nEpochs = 50  # CIFAR는 50 에폭이면 충분
 batchSize = 64  # H100: 64-128
 momentum = 0.9
 weightDecay = 1e-4

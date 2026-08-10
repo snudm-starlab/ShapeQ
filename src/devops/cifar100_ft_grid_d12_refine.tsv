@@ -1,0 +1,11 @@
+# Refinement around d_zero=12 plateau.
+# d12_rep1/rep2: replicates to confirm whether 66.13 was a positive outlier.
+# d11/d13/d14: fine-grain peak around plateau (12-16 was flat at sweep resolution).
+# All other hp at baseline (ce=1.0, cam=8, pert=0.3, tau=0.50).
+# Tab-separated. Lines starting with # are skipped.
+# name	lambda_ce	lambda_cam	lambda_pert	d_zero	tau_selce
+d12_rep1	1.0	8	0.3	12	0.50
+d12_rep2	1.0	8	0.3	12	0.50
+d11	1.0	8	0.3	11	0.50
+d13	1.0	8	0.3	13	0.50
+d14	1.0	8	0.3	14	0.50

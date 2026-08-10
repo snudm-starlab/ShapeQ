@@ -122,20 +122,25 @@ def collect_samples(root: Path) -> List[Tuple[Path, int]]:
 
     # Flat layout: parse label from filename
     samples = []
+    skipped = 0
     for p in sorted(root.rglob("*")):
         if not (p.is_file() and p.suffix.lower() in VALID_EXTS):
             continue
         m = _FLAT_PATTERN.search(p.name)
         if m is None:
-            raise RuntimeError(
-                f"Cannot extract class id from filename: {p.name}. "
-                f"Expected pattern containing 'class<digits>' "
-                f"(e.g. synthetic_class0042_img000123.png)."
-            )
+            # class id 없는 파일(예: final_grid_batch0000.png 그리드, 썸네일 등)은 건너뛴다.
+            skipped += 1
+            continue
         samples.append((p, int(m.group(1))))
 
+    if skipped:
+        print(f"[Info] class id 없는 파일 {skipped}개 건너뜀 "
+              f"(예: final_grid_*.png 그리드)")
     if not samples:
-        raise RuntimeError(f"No images found in: {root}")
+        raise RuntimeError(
+            f"No 'class<digits>' images found in: {root}. "
+            f"개별 이미지 파일명이 synthetic_class0042_img000123.png 형태인지 확인하세요."
+        )
     return samples
 
 
