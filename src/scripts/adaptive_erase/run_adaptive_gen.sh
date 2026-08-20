@@ -31,21 +31,22 @@ SEED="${SEED:-2}"
 GPU="${GPU:-0}"
 
 # multi-stage recipe (config_imagenet.env 기준)
-STAGES_RES="${STAGES_RES:-56,112,224}"
-STAGES_ITERS="${STAGES_ITERS:-1500,2000,3500}"   # 시각화용으로 약간 축소 (원본 2500/2500/3500)
+STAGES_RES="${STAGES_RES:-84,140,224}"
+STAGES_ITERS="${STAGES_ITERS:-2500,2500,3500}"   # 시각화용으로 약간 축소 (원본 2500/2500/3500)
 LR="${LR:-0.02}"
+BN_PATIENCE="${BN_PATIENCE:-300}"   # 0 disables BN-loss early stopping
 
 # base loss (working recipe)
 L_ONEHOT="${L_ONEHOT:-0.3}"; L_BN="${L_BN:-1.0}"; L_TV="${L_TV:-0.3}"
-L_L2="${L_L2:-0.5}"; L_EDGE="${L_EDGE:-0.3}"; L_SHAPE="${L_SHAPE:-0.3}"
+L_L2="${L_L2:-0.5}"; L_EDGE="${L_EDGE:-0.3}"; L_SHAPE="${L_SHAPE:-0.6}"
 E_CAM="${E_CAM:-3.0}"; E_EDGE="${E_EDGE:-8.7}"
 # local shape 레버 (이전엔 인자 자체가 없어 엔진 기본값 0.5/4 가 숨어있었음)
 L_CAM_COMPACT="${L_CAM_COMPACT:-0.5}"   # 0.5(기본)=단일 blob 강제 → 0.1 로 완화(0=off)
-PATCH="${PATCH:-4}"                     # patch-shuffle 크기. 4=너무 잘아 전역만 압박, 8~16=part-level
+PATCH="${PATCH:-32}"                     # patch-shuffle 크기. 4=너무 잘아 전역만 압박, 8~16=part-level
 
 # ---- Adaptive multi-erase 파라미터 ----
 L_ERASE="${L_ERASE:-0.03}"          # lambda_adv_erase
-ERASE_RATIO="${ERASE_RATIO:-0.1}"   # round당 추가 마스킹 비율 (3 round ≈ 0.6)
+ERASE_RATIO="${ERASE_RATIO:-0.2}"   # round당 추가 마스킹 비율 (3 round ≈ 0.6)
 ERASE_K_MAX="${ERASE_K_MAX:-3}"
 ERASE_CONF_DROP="${ERASE_CONF_DROP:-0.6}"
 ERASE_CONF_ABS="${ERASE_CONF_ABS:-0.1}"
@@ -53,11 +54,12 @@ ERASE_START_CONF="${ERASE_START_CONF:-0.3}"   # 객체 형성 전 조기 erase �
 ERASE_MIN_STAGE="${ERASE_MIN_STAGE:-1}"       # stage0(coarse 84) 배제
 ERASE_EVERY="${ERASE_EVERY:-1}"               # 시각화용 매 iter (비용 크면 ↑)
 
-OUT="${OUT:-./outputs/adaptive_erase/${MODEL}_cls${TARGET_CLASS}_seed${SEED}_LR${LR}_patch${PATCH}_ER${ERASE_RATIO}}"
+OUT="${OUT:-./outputs/adaptive_erase/${MODEL}_cls${TARGET_CLASS}_seed${SEED}_LR${LR}_patch${PATCH}_ER${ERASE_RATIO}_CAM_COMPACT${L_CAM_COMPACT}}"
 
 echo "=============================================================="
 echo "  Adaptive multi-erase 생성 실험"
 echo "  stages=${STAGES_RES} iters=${STAGES_ITERS}  class=${TARGET_CLASS}"
+echo "  lr=${LR} bn_patience=${BN_PATIENCE}"
 echo "  shape=${L_SHAPE} patch=${PATCH} cam_compact=${L_CAM_COMPACT} edge=${L_EDGE}/E${E_EDGE} tv=${L_TV}"
 echo "  k_max=${ERASE_K_MAX} conf_drop=${ERASE_CONF_DROP} conf_abs=${ERASE_CONF_ABS}"
 echo "  start_conf=${ERASE_START_CONF} min_stage=${ERASE_MIN_STAGE} every=${ERASE_EVERY}"
@@ -69,6 +71,7 @@ CUDA_VISIBLE_DEVICES="${GPU}" python -u shapeq_adaptive_erase.py \
     --target_class "${TARGET_CLASS}" \
     --batch_size "${BATCH}" --total_images "${TOTAL}" \
     --seed "${SEED}" --lr "${LR}" \
+    --bn_patience "${BN_PATIENCE}" \
     --resolutions "${STAGES_RES}" --iters_per_stage "${STAGES_ITERS}" \
     --stage_transition_noise 0.02 \
     --lambda_onehot "${L_ONEHOT}" --lambda_bn "${L_BN}" --lambda_tv "${L_TV}" \
