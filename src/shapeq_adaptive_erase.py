@@ -41,6 +41,171 @@ from shapeq_coarse2fine_advanced4 import CoarseToFineGenerator, patch_shuffle
 class AdaptiveEraseGenerator(CoarseToFineGenerator):
     """Adaptive erase, shape scheduling, CAM band loss를 적용한 생성기."""
 
+    def __init__(self, args):
+        super().__init__(args)
+        self._reset_cam_anchor_state()
+
+    def _reset_cam_anchor_state(self):
+        """배치마다 nearest-anchor 선택 상태를 초기화한다."""
+        self._cam_anchor_targets = None
+        self._cam_anchor_indices = None
+        self._cam_anchor_source_centroids = None
+        self._cam_anchor_selection_stage = None
+        self._last_cam_anchor_weight = 0.0
+        self._last_cam_anchor_distance = 0.0
+        self._last_cam_anchor_distance_max = 0.0
+
+    def optimize(self, batch_idx=0):
+        # 같은 generator 인스턴스로 여러 batch를 생성하므로 이전 batch의
+        # anchor가 다음 batch에 재사용되지 않도록 명시적으로 초기화한다.
+        self._reset_cam_anchor_state()
+        return super().optimize(batch_idx=batch_idx)
+
+    @staticmethod
+    def _cam_probability_and_centroid(features, weights):
+        """Class CAM 확률분포와 정규화 좌표계의 무게중심을 계산한다."""
+        B, _, H, W = features.shape
+        cam = (features * weights.unsqueeze(-1).unsqueeze(-1)).sum(dim=1)
+        cam = F.relu(cam)
+        cam_flat = cam.view(B, -1)
+        cam_mass = cam_flat.sum(dim=1, keepdim=True)
+        cam_prob = cam_flat / (cam_mass + 1e-8)
+        cam_prob = cam_prob.view(B, H, W)
+
+        coords_y = torch.linspace(
+            0, 1, H, device=features.device, dtype=features.dtype
+        ).view(1, H, 1)
+        coords_x = torch.linspace(
+            0, 1, W, device=features.device, dtype=features.dtype
+        ).view(1, 1, W)
+        center_y = (coords_y * cam_prob).sum(dim=(1, 2))
+        center_x = (coords_x * cam_prob).sum(dim=(1, 2))
+        centroids = torch.stack((center_x, center_y), dim=1)  # [B,2], (x,y)
+        return cam_prob, centroids, coords_x, coords_y, cam_mass.squeeze(1)
+
+    def _select_nearest_cam_anchors(self, image, labels, stage_idx, iteration):
+        """Jitter 없는 clean CAM에서 가장 가까운 3x3 anchor를 한 번 선택한다.
+
+        Anchor 좌표는 7x7 CAM의 가운데 세 위치(2,3,4번 cell)에 해당하는
+        1/3, 1/2, 2/3을 사용한다. 선택 결과는 해당 배치의 남은 stage 동안
+        고정되어 iteration별 hard assignment 전환을 막는다.
+        """
+        args = self.args
+        if not getattr(args, 'use_cam_anchor_grid', False):
+            return
+        if args.lambda_cam_compact <= 0 or self._cam_anchor_targets is not None:
+            return
+
+        anchor_stage = int(getattr(args, 'cam_area_min_stage', 0))
+        anchor_iter = int(getattr(args, 'cam_area_warmup_iters', 0))
+        if stage_idx < anchor_stage:
+            return
+        if stage_idx == anchor_stage and iteration < anchor_iter:
+            return
+
+        # Anchor 선택 forward는 위치를 흔들지 않는 clean image에서 단 한 번만
+        # 수행한다. BN matcher는 꺼서 main-path BN loss 통계를 오염시키지 않는다.
+        previous_bn_enabled = self.bn_matcher.enabled
+        self.bn_matcher.enabled = False
+        try:
+            with torch.no_grad():
+                _ = self.teacher_model(image.detach())
+                features = self._cam_features
+                weights = self._fc_weights[labels]
+                _, centroids, _, _, cam_mass = self._cam_probability_and_centroid(
+                    features, weights)
+        finally:
+            self.bn_matcher.enabled = previous_bn_enabled
+
+        values = torch.tensor(
+            [1.0 / 3.0, 0.5, 2.0 / 3.0],
+            device=image.device,
+            dtype=centroids.dtype,
+        )
+        # row-major: 좌상단부터 우하단까지 anchor#0 ... anchor#8.
+        anchors = torch.stack([
+            torch.stack((x, y)) for y in values for x in values
+        ])
+        # ReLU CAM이 완전히 0인 드문 샘플은 (0,0)을 실제 무게중심으로
+        # 오인하지 않고 중앙 anchor로 보낸다.
+        valid_cam = cam_mass > 1e-8
+        center_fallback = torch.full_like(centroids, 0.5)
+        centroids = torch.where(valid_cam.unsqueeze(1), centroids, center_fallback)
+        distance_sq = (centroids[:, None, :] - anchors[None, :, :]).pow(2).sum(dim=2)
+        indices = distance_sq.argmin(dim=1)
+
+        self._cam_anchor_indices = indices.detach()
+        self._cam_anchor_targets = anchors[indices].detach()
+        self._cam_anchor_source_centroids = centroids.detach()
+        self._cam_anchor_selection_stage = stage_idx
+
+        occupancy = torch.bincount(indices, minlength=9).detach().cpu().tolist()
+        print(f"\n  [CAM Anchor] clean CAM 기준 nearest 3x3 anchor 고정 "
+              f"(stage={stage_idx}, iter={iteration})")
+        for sample_idx, (centroid, anchor, anchor_idx) in enumerate(zip(
+                centroids.detach().cpu(),
+                self._cam_anchor_targets.cpu(),
+                indices.detach().cpu())):
+            distance = torch.linalg.vector_norm(centroid - anchor).item()
+            print(f"    sample {sample_idx:02d}: "
+                  f"centroid=({centroid[0]:.3f},{centroid[1]:.3f}) -> "
+                  f"anchor#{int(anchor_idx)}=({anchor[0]:.3f},{anchor[1]:.3f}), "
+                  f"distance={distance:.3f}")
+        print(f"    occupancy(row-major 3x3)={occupancy}")
+
+    def _cam_anchor_blend_weight(self, stage_idx, iteration):
+        """선택 stage에서는 CAM-area ramp, 이후 stage에서는 1을 반환한다."""
+        if self._cam_anchor_targets is None:
+            return 0.0
+        selection_stage = int(self._cam_anchor_selection_stage)
+        if stage_idx < selection_stage:
+            return 0.0
+        if stage_idx > selection_stage:
+            return 1.0
+
+        warmup_iters = int(getattr(self.args, 'cam_area_warmup_iters', 0))
+        ramp_iters = int(getattr(self.args, 'cam_area_ramp_iters', 0))
+        if iteration < warmup_iters:
+            return 0.0
+        if ramp_iters <= 0:
+            return 1.0
+        return min(1.0, max(0.0, (iteration - warmup_iters) / ramp_iters))
+
+    def compute_cam_grid_anchor_compact_loss(self, labels, stage_idx, iteration):
+        """기존 centroid compactness를 선택된 3x3 anchor 방향으로 전환한다."""
+        features = self._cam_features
+        weights = self._fc_weights[labels]
+        cam_prob, centroids, coords_x, coords_y, _ = (
+            self._cam_probability_and_centroid(features, weights))
+
+        center_x = centroids[:, 0].view(-1, 1, 1)
+        center_y = centroids[:, 1].view(-1, 1, 1)
+        self_dist_sq = ((coords_x - center_x).pow(2)
+                        + (coords_y - center_y).pow(2))
+        self_loss = (cam_prob * self_dist_sq).sum(dim=(1, 2))
+
+        anchor_weight = self._cam_anchor_blend_weight(stage_idx, iteration)
+        if self._cam_anchor_targets is None or anchor_weight <= 0:
+            self._last_cam_anchor_weight = anchor_weight
+            self._last_cam_anchor_distance = 0.0
+            self._last_cam_anchor_distance_max = 0.0
+            return self_loss.mean()
+
+        anchors = self._cam_anchor_targets.to(
+            device=features.device, dtype=features.dtype)
+        anchor_x = anchors[:, 0].view(-1, 1, 1)
+        anchor_y = anchors[:, 1].view(-1, 1, 1)
+        anchor_dist_sq = ((coords_x - anchor_x).pow(2)
+                          + (coords_y - anchor_y).pow(2))
+        anchor_loss = (cam_prob * anchor_dist_sq).sum(dim=(1, 2))
+
+        centroid_distance = torch.linalg.vector_norm(centroids - anchors, dim=1)
+        self._last_cam_anchor_weight = anchor_weight
+        self._last_cam_anchor_distance = centroid_distance.mean().item()
+        self._last_cam_anchor_distance_max = centroid_distance.max().item()
+        return ((1.0 - anchor_weight) * self_loss
+                + anchor_weight * anchor_loss).mean()
+
     def compute_cam_entropy_band_loss(self, labels, stage_idx, iteration):
         """CAM entropy를 ``[cam_min_entropy, cam_target_entropy]``에 유지.
 
@@ -114,8 +279,14 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
         min_stage = int(getattr(self.args, 'cam_area_min_stage', 0))
         warmup_iters = int(getattr(self.args, 'cam_area_warmup_iters', 0))
         ramp_iters = int(getattr(self.args, 'cam_area_ramp_iters', 0))
+        # Warm-up/ramp는 CAM area를 처음 도입하는 stage에서 한 번만 수행한다.
+        # 이후 고해상도 stage에서 weight를 다시 0으로 초기화하면, 이미 형성된
+        # CAM 면적이 compactness에 의해 수축한 뒤 재확장되면서 객체 구조가
+        # 손상될 수 있다. 따라서 min_stage 이후에는 처음부터 full weight 유지.
         area_weight = 0.0
-        if stage_idx >= min_stage and iteration >= warmup_iters:
+        if stage_idx > min_stage:
+            area_weight = 1.0
+        elif stage_idx == min_stage and iteration >= warmup_iters:
             if ramp_iters > 0:
                 area_weight = min(
                     1.0,
@@ -233,6 +404,8 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
         self.bn_matcher.clear()
 
         image = self._latent_to_image(latent)
+        self._select_nearest_cam_anchors(
+            image, labels, stage_idx=stage_idx, iteration=iteration)
         aug_image = self._random_jitter(image, padding=args.jitter_padding)
         output = self.teacher_model(aug_image)
 
@@ -257,7 +430,11 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
 
         cam_compact_loss = torch.zeros(1, device=self.device)
         if args.lambda_cam_compact > 0:
-            cam_compact_loss = self.compute_cam_compact_loss(labels)
+            if getattr(args, 'use_cam_anchor_grid', False):
+                cam_compact_loss = self.compute_cam_grid_anchor_compact_loss(
+                    labels, stage_idx=stage_idx, iteration=iteration)
+            else:
+                cam_compact_loss = self.compute_cam_compact_loss(labels)
 
         edge_loss = torch.zeros(1, device=self.device)
         if args.lambda_edge > 0:
@@ -359,6 +536,9 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
                   f"{getattr(self, '_last_cam_area_max', 0):.2f}],"
                   f"w={getattr(self, '_last_cam_area_weight', 0):.2f}) | "
                   f"CCompact: {cam_compact_loss.item():.4f} | "
+                  f"Anchor(w={getattr(self, '_last_cam_anchor_weight', 0):.2f},"
+                  f"d={getattr(self, '_last_cam_anchor_distance', 0):.3f},"
+                  f"max={getattr(self, '_last_cam_anchor_distance_max', 0):.3f}) | "
                   f"Edge: {edge_loss.item():.4f}(H={getattr(self, '_last_edge_entropy', 0):.2f}) | "
                   f"{shape_str}"
                   f"{adv_erase_str}"
@@ -374,6 +554,10 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
             'cam': cam_loss.item(),
             'cam_area': cam_area_loss.item(),
             'cam_compact': cam_compact_loss.item(),
+            'cam_anchor_weight': getattr(self, '_last_cam_anchor_weight', 0.0),
+            'cam_anchor_distance': getattr(self, '_last_cam_anchor_distance', 0.0),
+            'cam_anchor_distance_max': getattr(
+                self, '_last_cam_anchor_distance_max', 0.0),
             'edge': edge_loss.item(),
             'shape': shape_loss.item(),
             'shape_weight': shape_weight,
@@ -398,7 +582,9 @@ def parse_args():
     """adaptive 전용 인자를 sys.argv 에서 먼저 떼어내고, 나머지는
     multistage wrapper 의 parse_args 로 처리한 뒤 두 결과를 합친다.
     (원본 wrapper 를 수정하지 않기 위한 방식)"""
-    ap = argparse.ArgumentParser(add_help=False)
+    # Base parser로 넘길 옵션(예: --lambda_cam)이 adaptive 전용 옵션
+    # (--lambda_cam_area)의 축약형으로 잘못 소비되지 않도록 abbreviation을 끈다.
+    ap = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     ap.add_argument('--erase_k_max', type=int, default=3,
                     help='cascade 최대 round 수 (forward 폭주 방지 하드캡)')
     ap.add_argument('--erase_conf_drop', type=float, default=0.6,
@@ -440,9 +626,13 @@ def parse_args():
     ap.add_argument('--cam_area_min_stage', type=int, default=0,
                     help='CAM area band를 적용하기 시작할 최소 stage index')
     ap.add_argument('--cam_area_warmup_iters', type=int, default=0,
-                    help='각 적용 stage에서 CAM area loss의 warm-up iteration 수')
+                    help='최초 적용 stage에서 CAM area loss의 warm-up iteration 수')
     ap.add_argument('--cam_area_ramp_iters', type=int, default=0,
-                    help='CAM area loss weight의 선형 ramp iteration 수')
+                    help='최초 적용 stage의 warm-up 후 선형 ramp iteration 수; '
+                         '이후 stage는 full weight 유지')
+    ap.add_argument('--use_cam_anchor_grid', action='store_true',
+                    help='clean CAM 무게중심을 nearest 3x3 safe anchor에 한 번 고정하고, '
+                         'CAM-area ramp로 anchor compactness를 적용')
     adaptive_ns, remaining = ap.parse_known_args()
     sys.argv = [sys.argv[0]] + remaining
 
@@ -497,7 +687,11 @@ def main():
           f"temperature={args.cam_area_temperature}")
     print(f"  cam_area_min_stage={args.cam_area_min_stage}  "
           f"warmup={args.cam_area_warmup_iters}  "
-          f"ramp={args.cam_area_ramp_iters}")
+          f"ramp={args.cam_area_ramp_iters}  ramp_once=True")
+    print(f"  cam_anchor_grid={args.use_cam_anchor_grid}  "
+          f"anchors=[1/3, 1/2, 2/3]^2  "
+          f"selection=clean@stage{args.cam_area_min_stage}/"
+          f"iter{args.cam_area_warmup_iters}")
     print(f"  총 {args.total_images}장 생성 예정 "
           f"({num_batches} batches x {args.batch_size})")
 

@@ -52,6 +52,7 @@ CAM_AREA_TEMPERATURE="${CAM_AREA_TEMPERATURE:-0.1}"
 CAM_AREA_MIN_STAGE="${CAM_AREA_MIN_STAGE:-1}"
 CAM_AREA_WARMUP_ITERS="${CAM_AREA_WARMUP_ITERS:-300}"
 CAM_AREA_RAMP_ITERS="${CAM_AREA_RAMP_ITERS:-500}"
+USE_CAM_ANCHOR_GRID="${USE_CAM_ANCHOR_GRID:-1}"
 # local shape 레버 (이전엔 인자 자체가 없어 엔진 기본값 0.5/4 가 숨어있었음)
 L_CAM_COMPACT="${L_CAM_COMPACT:-0.1}"   # 과도한 CAM collapse를 피하도록 완화
 PATCH="${PATCH:-32}"                     # patch-shuffle 크기. 4=너무 잘아 전역만 압박, 8~16=part-level
@@ -79,11 +80,17 @@ echo "  shape=${L_SHAPE} patch=${PATCH} cam=${L_CAM}/H[${E_CAM_MIN},${E_CAM}] ca
 echo "  shape_min_stage=${SHAPE_MIN_STAGE} warmup=${SHAPE_WARMUP_ITERS} ramp=${SHAPE_RAMP_ITERS}"
 echo "  cam_entropy_min_stage=${CAM_ENTROPY_MIN_STAGE} warmup=${CAM_ENTROPY_WARMUP_ITERS} ramp=${CAM_ENTROPY_RAMP_ITERS}"
 echo "  cam_area=${L_CAM_AREA}/A[${CAM_AREA_MIN},${CAM_AREA_MAX}] threshold=${CAM_AREA_THRESHOLD} temperature=${CAM_AREA_TEMPERATURE}"
-echo "  cam_area_min_stage=${CAM_AREA_MIN_STAGE} warmup=${CAM_AREA_WARMUP_ITERS} ramp=${CAM_AREA_RAMP_ITERS}"
+echo "  cam_area_min_stage=${CAM_AREA_MIN_STAGE} warmup=${CAM_AREA_WARMUP_ITERS} ramp=${CAM_AREA_RAMP_ITERS} ramp_once=1"
+echo "  cam_anchor_grid=${USE_CAM_ANCHOR_GRID} anchors=[1/3,1/2,2/3]^2 nearest-clean-centroid"
 echo "  k_max=${ERASE_K_MAX} conf_drop=${ERASE_CONF_DROP} conf_abs=${ERASE_CONF_ABS}"
 echo "  start_conf=${ERASE_START_CONF} min_stage=${ERASE_MIN_STAGE} every=${ERASE_EVERY}"
 echo "  out=${OUT}"
 echo "=============================================================="
+
+CAM_ANCHOR_ARGS=()
+if [[ "${USE_CAM_ANCHOR_GRID}" == "1" ]]; then
+    CAM_ANCHOR_ARGS+=(--use_cam_anchor_grid)
+fi
 
 CUDA_VISIBLE_DEVICES="${GPU}" python -u shapeq_adaptive_erase.py \
     --model_name "${MODEL}" --dataset "${DATASET}" \
@@ -106,6 +113,7 @@ CUDA_VISIBLE_DEVICES="${GPU}" python -u shapeq_adaptive_erase.py \
     --cam_area_min_stage "${CAM_AREA_MIN_STAGE}" \
     --cam_area_warmup_iters "${CAM_AREA_WARMUP_ITERS}" \
     --cam_area_ramp_iters "${CAM_AREA_RAMP_ITERS}" \
+    "${CAM_ANCHOR_ARGS[@]}" \
     --lambda_cam_compact "${L_CAM_COMPACT}" --patch_size "${PATCH}" \
     --shape_min_stage "${SHAPE_MIN_STAGE}" \
     --shape_warmup_iters "${SHAPE_WARMUP_ITERS}" \
