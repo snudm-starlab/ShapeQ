@@ -39,10 +39,25 @@ BN_PATIENCE="${BN_PATIENCE:-300}"   # 0 disables BN-loss early stopping
 # base loss (working recipe)
 L_ONEHOT="${L_ONEHOT:-0.3}"; L_BN="${L_BN:-1.0}"; L_TV="${L_TV:-0.3}"
 L_L2="${L_L2:-0.5}"; L_EDGE="${L_EDGE:-0.3}"; L_SHAPE="${L_SHAPE:-0.6}"
-E_CAM="${E_CAM:-3.0}"; E_EDGE="${E_EDGE:-8.7}"
+L_CAM="${L_CAM:-0.0}"   # entropy loss; fixed-area 실험에서는 off
+E_CAM_MIN="${E_CAM_MIN:-2.5}"; E_CAM="${E_CAM:-3.0}"; E_EDGE="${E_EDGE:-8.7}"
+CAM_ENTROPY_MIN_STAGE="${CAM_ENTROPY_MIN_STAGE:-1}"
+CAM_ENTROPY_WARMUP_ITERS="${CAM_ENTROPY_WARMUP_ITERS:-300}"
+CAM_ENTROPY_RAMP_ITERS="${CAM_ENTROPY_RAMP_ITERS:-500}"
+L_CAM_AREA="${L_CAM_AREA:-0.5}"
+CAM_AREA_MIN="${CAM_AREA_MIN:-0.30}"
+CAM_AREA_MAX="${CAM_AREA_MAX:-0.40}"
+CAM_AREA_THRESHOLD="${CAM_AREA_THRESHOLD:-0.5}"
+CAM_AREA_TEMPERATURE="${CAM_AREA_TEMPERATURE:-0.1}"
+CAM_AREA_MIN_STAGE="${CAM_AREA_MIN_STAGE:-1}"
+CAM_AREA_WARMUP_ITERS="${CAM_AREA_WARMUP_ITERS:-300}"
+CAM_AREA_RAMP_ITERS="${CAM_AREA_RAMP_ITERS:-500}"
 # local shape 레버 (이전엔 인자 자체가 없어 엔진 기본값 0.5/4 가 숨어있었음)
-L_CAM_COMPACT="${L_CAM_COMPACT:-0.5}"   # 0.5(기본)=단일 blob 강제 → 0.1 로 완화(0=off)
+L_CAM_COMPACT="${L_CAM_COMPACT:-0.1}"   # 과도한 CAM collapse를 피하도록 완화
 PATCH="${PATCH:-32}"                     # patch-shuffle 크기. 4=너무 잘아 전역만 압박, 8~16=part-level
+SHAPE_MIN_STAGE="${SHAPE_MIN_STAGE:-2}"
+SHAPE_WARMUP_ITERS="${SHAPE_WARMUP_ITERS:-500}"
+SHAPE_RAMP_ITERS="${SHAPE_RAMP_ITERS:-1000}"
 
 # ---- Adaptive multi-erase 파라미터 ----
 L_ERASE="${L_ERASE:-0.03}"          # lambda_adv_erase
@@ -60,7 +75,11 @@ echo "=============================================================="
 echo "  Adaptive multi-erase 생성 실험"
 echo "  stages=${STAGES_RES} iters=${STAGES_ITERS}  class=${TARGET_CLASS}"
 echo "  lr=${LR} bn_patience=${BN_PATIENCE}"
-echo "  shape=${L_SHAPE} patch=${PATCH} cam_compact=${L_CAM_COMPACT} edge=${L_EDGE}/E${E_EDGE} tv=${L_TV}"
+echo "  shape=${L_SHAPE} patch=${PATCH} cam=${L_CAM}/H[${E_CAM_MIN},${E_CAM}] cam_compact=${L_CAM_COMPACT} edge=${L_EDGE}/E${E_EDGE} tv=${L_TV}"
+echo "  shape_min_stage=${SHAPE_MIN_STAGE} warmup=${SHAPE_WARMUP_ITERS} ramp=${SHAPE_RAMP_ITERS}"
+echo "  cam_entropy_min_stage=${CAM_ENTROPY_MIN_STAGE} warmup=${CAM_ENTROPY_WARMUP_ITERS} ramp=${CAM_ENTROPY_RAMP_ITERS}"
+echo "  cam_area=${L_CAM_AREA}/A[${CAM_AREA_MIN},${CAM_AREA_MAX}] threshold=${CAM_AREA_THRESHOLD} temperature=${CAM_AREA_TEMPERATURE}"
+echo "  cam_area_min_stage=${CAM_AREA_MIN_STAGE} warmup=${CAM_AREA_WARMUP_ITERS} ramp=${CAM_AREA_RAMP_ITERS}"
 echo "  k_max=${ERASE_K_MAX} conf_drop=${ERASE_CONF_DROP} conf_abs=${ERASE_CONF_ABS}"
 echo "  start_conf=${ERASE_START_CONF} min_stage=${ERASE_MIN_STAGE} every=${ERASE_EVERY}"
 echo "  out=${OUT}"
@@ -76,7 +95,21 @@ CUDA_VISIBLE_DEVICES="${GPU}" python -u shapeq_adaptive_erase.py \
     --stage_transition_noise 0.02 \
     --lambda_onehot "${L_ONEHOT}" --lambda_bn "${L_BN}" --lambda_tv "${L_TV}" \
     --lambda_l2 "${L_L2}" --lambda_edge "${L_EDGE}" --lambda_shape "${L_SHAPE}" \
+    --lambda_cam "${L_CAM}" --cam_min_entropy "${E_CAM_MIN}" \
+    --cam_entropy_min_stage "${CAM_ENTROPY_MIN_STAGE}" \
+    --cam_entropy_warmup_iters "${CAM_ENTROPY_WARMUP_ITERS}" \
+    --cam_entropy_ramp_iters "${CAM_ENTROPY_RAMP_ITERS}" \
+    --lambda_cam_area "${L_CAM_AREA}" \
+    --cam_area_min "${CAM_AREA_MIN}" --cam_area_max "${CAM_AREA_MAX}" \
+    --cam_area_threshold "${CAM_AREA_THRESHOLD}" \
+    --cam_area_temperature "${CAM_AREA_TEMPERATURE}" \
+    --cam_area_min_stage "${CAM_AREA_MIN_STAGE}" \
+    --cam_area_warmup_iters "${CAM_AREA_WARMUP_ITERS}" \
+    --cam_area_ramp_iters "${CAM_AREA_RAMP_ITERS}" \
     --lambda_cam_compact "${L_CAM_COMPACT}" --patch_size "${PATCH}" \
+    --shape_min_stage "${SHAPE_MIN_STAGE}" \
+    --shape_warmup_iters "${SHAPE_WARMUP_ITERS}" \
+    --shape_ramp_iters "${SHAPE_RAMP_ITERS}" \
     --cam_target_entropy "${E_CAM}" --edge_target_entropy "${E_EDGE}" \
     --use_shape_shuffle \
     --use_cam_erasing --lambda_adv_erase "${L_ERASE}" --cam_erase_ratio "${ERASE_RATIO}" \

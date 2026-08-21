@@ -9,9 +9,9 @@ CoarseToFineGenerator 를 상속해 erasing 부분만 confidence-gated cascade �
   - 이 파일:                                          adaptive cascade erase
   => A/B = "원본 wrapper vs 이 파일" 을 같은 --seed 로 실행해 비교.
 
-erasing 을 제외한 모든 로직(loss, stage, seed, viz, save_cam_vis, save_erased_cam 등)은
-부모 클래스 것을 그대로 상속해서 사용한다. stage_update 만 오버라이드하며,
-그 안에서 backward pass 3(단일 erase) → _adaptive_cascade_erase 로 교체한다.
+대부분의 로직(stage, seed, viz, save_cam_vis, save_erased_cam 등)은 부모 클래스 것을
+그대로 상속한다. stage_update에서 adaptive erase와 shape scheduling을 적용하고,
+CAM에는 entropy band 또는 soft-area band를 선택적으로 적용한다.
 
 인자: multistage wrapper 의 parse_args 를 재사용하고, adaptive 전용 인자만 추가한다.
 
@@ -39,7 +39,96 @@ from shapeq_coarse2fine_advanced4 import CoarseToFineGenerator, patch_shuffle
 
 
 class AdaptiveEraseGenerator(CoarseToFineGenerator):
-    """erasing 만 confidence-gated cascade 로 교체한 생성기."""
+    """Adaptive erase, shape scheduling, CAM band loss를 적용한 생성기."""
+
+    def compute_cam_entropy_band_loss(self, labels, stage_idx, iteration):
+        """CAM entropy를 ``[cam_min_entropy, cam_target_entropy]``에 유지.
+
+        부모 구현은 upper bound만 적용하므로 CAM이 한두 판별 부위로
+        과도하게 붕괴해도 loss가 0이다. Adaptive 실험에서는 lower bound도
+        함께 적용해 너무 좁은 CAM과 너무 넓은 CAM을 모두 억제한다.
+        """
+        features = self._cam_features
+        B = features.shape[0]
+        weights = self._fc_weights[labels]
+
+        cam = (features * weights.unsqueeze(-1).unsqueeze(-1)).sum(dim=1)
+        cam = F.relu(cam)
+        cam_flat = cam.view(B, -1)
+        cam_prob = cam_flat / (cam_flat.sum(dim=1, keepdim=True) + 1e-8)
+        entropy = -(cam_prob * torch.log(cam_prob + 1e-8)).sum(dim=1)
+        self._last_cam_entropy = entropy.mean().item()
+
+        min_entropy = float(getattr(self.args, 'cam_min_entropy', 0.0))
+        max_entropy = float(self.args.cam_target_entropy)
+        min_stage = int(getattr(self.args, 'cam_entropy_min_stage', 0))
+        warmup_iters = int(getattr(self.args, 'cam_entropy_warmup_iters', 0))
+        ramp_iters = int(getattr(self.args, 'cam_entropy_ramp_iters', 0))
+        lower_weight = 0.0
+        if stage_idx >= min_stage and iteration >= warmup_iters:
+            if ramp_iters > 0:
+                lower_weight = min(
+                    1.0,
+                    max(0.0, (iteration - warmup_iters) / ramp_iters)
+                )
+            else:
+                lower_weight = 1.0
+        self._last_cam_lower_weight = lower_weight
+
+        lower_loss = torch.clamp(min_entropy - entropy, min=0)
+        upper_loss = torch.clamp(entropy - max_entropy, min=0)
+        return (lower_weight * lower_loss + upper_loss).mean()
+
+    def compute_cam_area_band_loss(self, labels, stage_idx, iteration):
+        """Soft CAM 면적을 이미지별 허용 범위 안에 유지한다.
+
+        CAM을 이미지별 peak로 정규화한 후 differentiable threshold를 적용한다.
+        면적은 실제 RGB foreground가 아니라 7x7 class-attention footprint이므로,
+        객체 크기 제어의 proxy로만 사용한다.
+        """
+        features = self._cam_features
+        B = features.shape[0]
+        weights = self._fc_weights[labels]
+
+        cam = (features * weights.unsqueeze(-1).unsqueeze(-1)).sum(dim=1)
+        cam = F.relu(cam)
+        cam_flat = cam.view(B, -1)
+
+        # Entropy도 계속 기록하되, area-only 실험에서는 loss로 사용하지 않는다.
+        cam_prob = cam_flat / (cam_flat.sum(dim=1, keepdim=True) + 1e-8)
+        entropy = -(cam_prob * torch.log(cam_prob + 1e-8)).sum(dim=1)
+        self._last_cam_entropy = entropy.mean().item()
+
+        peak = cam_flat.max(dim=1, keepdim=True).values
+        cam_norm = cam_flat / (peak + 1e-8)
+        threshold = float(getattr(self.args, 'cam_area_threshold', 0.5))
+        temperature = float(getattr(self.args, 'cam_area_temperature', 0.1))
+        soft_mask = torch.sigmoid((cam_norm - threshold) / temperature)
+        area_ratio = soft_mask.mean(dim=1)
+
+        area_min = float(getattr(self.args, 'cam_area_min', 0.3))
+        area_max = float(getattr(self.args, 'cam_area_max', 0.4))
+        area_loss = (torch.clamp(area_min - area_ratio, min=0)
+                     + torch.clamp(area_ratio - area_max, min=0))
+
+        min_stage = int(getattr(self.args, 'cam_area_min_stage', 0))
+        warmup_iters = int(getattr(self.args, 'cam_area_warmup_iters', 0))
+        ramp_iters = int(getattr(self.args, 'cam_area_ramp_iters', 0))
+        area_weight = 0.0
+        if stage_idx >= min_stage and iteration >= warmup_iters:
+            if ramp_iters > 0:
+                area_weight = min(
+                    1.0,
+                    max(0.0, (iteration - warmup_iters) / ramp_iters)
+                )
+            else:
+                area_weight = 1.0
+
+        self._last_cam_area = area_ratio.mean().item()
+        self._last_cam_area_min = area_ratio.min().item()
+        self._last_cam_area_max = area_ratio.max().item()
+        self._last_cam_area_weight = area_weight
+        return area_weight * area_loss.mean()
 
     # ------------------------------------------------------------------
     # Confidence-gated cascade erasing
@@ -158,7 +247,13 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
 
         cam_loss = torch.zeros(1, device=self.device)
         if args.lambda_cam > 0:
-            cam_loss = self.compute_cam_compactness_loss(labels)
+            cam_loss = self.compute_cam_entropy_band_loss(
+                labels, stage_idx=stage_idx, iteration=iteration)
+
+        cam_area_loss = torch.zeros(1, device=self.device)
+        if getattr(args, 'lambda_cam_area', 0.0) > 0:
+            cam_area_loss = self.compute_cam_area_band_loss(
+                labels, stage_idx=stage_idx, iteration=iteration)
 
         cam_compact_loss = torch.zeros(1, device=self.device)
         if args.lambda_cam_compact > 0:
@@ -175,6 +270,7 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
                      + args.lambda_bn * bn_loss
                      + args.lambda_tv * tv_loss
                      + args.lambda_cam * cam_loss
+                     + args.lambda_cam_area * cam_area_loss
                      + args.lambda_cam_compact * cam_compact_loss
                      + args.lambda_edge * edge_loss
                      + args.lambda_l2 * l2_loss)
@@ -182,14 +278,30 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
 
         # ── Backward pass 2: Shape Shuffle Loss ──
         shape_loss = torch.zeros(1, device=self.device)
-        if args.use_shape_shuffle and args.lambda_shape > 0:
+        shape_weight = 0.0
+        shape_min_stage = int(getattr(args, 'shape_min_stage', 0))
+        shape_warmup_iters = int(getattr(args, 'shape_warmup_iters', 0))
+        shape_ramp_iters = int(getattr(args, 'shape_ramp_iters', 0))
+        if (args.use_shape_shuffle and args.lambda_shape > 0
+                and stage_idx >= shape_min_stage
+                and iteration >= shape_warmup_iters):
+            if shape_ramp_iters > 0:
+                ramp_progress = min(
+                    1.0,
+                    max(0.0, (iteration - shape_warmup_iters) / shape_ramp_iters)
+                )
+            else:
+                ramp_progress = 1.0
+            shape_weight = args.lambda_shape * ramp_progress
+
+        if shape_weight > 0:
             image_shuffle = self._latent_to_image(latent)
             shuffled = patch_shuffle(image_shuffle, patch_size=args.patch_size)
             self.bn_matcher.enabled = False
             output_shuffled = self.teacher_model(shuffled)
             self.bn_matcher.enabled = True
             shape_loss = F.softmax(output_shuffled, dim=1).max(1)[0].mean()
-            (args.lambda_shape * shape_loss).backward()
+            (shape_weight * shape_loss).backward()
 
         # ── Backward pass 3: [교체] confidence-gated cascade erasing ──
         # timing 게이트: (1) stage 게이트 (2) N iter 마다 (3) clean confidence 임계
@@ -206,7 +318,7 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
                 adv_erase_loss = torch.tensor(adv_val, device=self.device)
 
         total_loss = (main_loss.detach()
-                      + args.lambda_shape * shape_loss.detach()
+                      + shape_weight * shape_loss.detach()
                       + args.lambda_adv_erase * adv_erase_loss.detach())
 
         # Gradient clipping (NaN-safe)
@@ -230,14 +342,22 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
                 adv_erase_str = f"AdvErasex{erase_rounds}: {adv_erase_loss.item():.4f} | "
             shape_str = ""
             if args.use_shape_shuffle and args.lambda_shape > 0:
-                shape_str = f"Shape: {shape_loss.item():.4f} | "
+                shape_str = (f"Shape(w={shape_weight:.4f}): "
+                             f"{shape_loss.item():.4f} | ")
             print(f"[Stage{stage_idx} "
                   f"Iter {iteration:05d}] "
                   f"Loss: {total_loss.item():.4f} | "
                   f"OneHot: {onehot_loss.item():.4f} | "
                   f"BN: {bn_loss.item():.4f} | "
                   f"TV: {tv_loss.item():.4f} | "
-                  f"CAM: {cam_loss.item():.4f}(H={getattr(self, '_last_cam_entropy', 0):.2f}) | "
+                  f"CAM: {cam_loss.item():.4f}"
+                  f"(H={getattr(self, '_last_cam_entropy', 0):.2f},"
+                  f"low_w={getattr(self, '_last_cam_lower_weight', 0):.2f}) | "
+                  f"CAMArea: {cam_area_loss.item():.4f}"
+                  f"(A={getattr(self, '_last_cam_area', 0):.2f},"
+                  f"[{getattr(self, '_last_cam_area_min', 0):.2f},"
+                  f"{getattr(self, '_last_cam_area_max', 0):.2f}],"
+                  f"w={getattr(self, '_last_cam_area_weight', 0):.2f}) | "
                   f"CCompact: {cam_compact_loss.item():.4f} | "
                   f"Edge: {edge_loss.item():.4f}(H={getattr(self, '_last_edge_entropy', 0):.2f}) | "
                   f"{shape_str}"
@@ -252,13 +372,20 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
             'bn': bn_loss.item(),
             'tv': tv_loss.item(),
             'cam': cam_loss.item(),
+            'cam_area': cam_area_loss.item(),
             'cam_compact': cam_compact_loss.item(),
             'edge': edge_loss.item(),
             'shape': shape_loss.item(),
+            'shape_weight': shape_weight,
             'adv_erase': adv_erase_loss.item(),
             'l2': l2_loss.item(),
             'grad': grad_norm,
             'cam_entropy': getattr(self, '_last_cam_entropy', 0.0),
+            'cam_lower_weight': getattr(self, '_last_cam_lower_weight', 0.0),
+            'cam_area_ratio': getattr(self, '_last_cam_area', 0.0),
+            'cam_area_min': getattr(self, '_last_cam_area_min', 0.0),
+            'cam_area_max': getattr(self, '_last_cam_area_max', 0.0),
+            'cam_area_weight': getattr(self, '_last_cam_area_weight', 0.0),
             'erase_rounds': erase_rounds,
         }
 
@@ -286,6 +413,36 @@ def parse_args():
                     help='timing 게이트: 이 stage 이상에서만 erase (coarse 배제)')
     ap.add_argument('--erase_every', type=int, default=1,
                     help='timing/비용: N iter 마다 cascade 수행')
+    ap.add_argument('--shape_min_stage', type=int, default=0,
+                    help='shape-shuffle를 적용하기 시작할 최소 stage index')
+    ap.add_argument('--shape_warmup_iters', type=int, default=0,
+                    help='각 적용 stage 시작 후 shape-shuffle를 끄는 iteration 수')
+    ap.add_argument('--shape_ramp_iters', type=int, default=0,
+                    help='warm-up 후 lambda_shape가 목표값까지 선형 증가하는 iteration 수')
+    ap.add_argument('--cam_min_entropy', type=float, default=0.0,
+                    help='CAM entropy lower bound (0이면 부모의 upper-bound 동작과 동일)')
+    ap.add_argument('--cam_entropy_min_stage', type=int, default=0,
+                    help='CAM entropy lower bound를 적용하기 시작할 최소 stage index')
+    ap.add_argument('--cam_entropy_warmup_iters', type=int, default=0,
+                    help='각 적용 stage에서 CAM entropy lower bound의 warm-up iteration 수')
+    ap.add_argument('--cam_entropy_ramp_iters', type=int, default=0,
+                    help='CAM entropy lower-bound loss weight의 선형 ramp iteration 수')
+    ap.add_argument('--lambda_cam_area', type=float, default=0.0,
+                    help='soft CAM area band loss weight')
+    ap.add_argument('--cam_area_min', type=float, default=0.3,
+                    help='soft CAM area ratio lower bound')
+    ap.add_argument('--cam_area_max', type=float, default=0.4,
+                    help='soft CAM area ratio upper bound')
+    ap.add_argument('--cam_area_threshold', type=float, default=0.5,
+                    help='peak-normalized CAM의 soft-mask threshold')
+    ap.add_argument('--cam_area_temperature', type=float, default=0.1,
+                    help='soft-mask sigmoid temperature')
+    ap.add_argument('--cam_area_min_stage', type=int, default=0,
+                    help='CAM area band를 적용하기 시작할 최소 stage index')
+    ap.add_argument('--cam_area_warmup_iters', type=int, default=0,
+                    help='각 적용 stage에서 CAM area loss의 warm-up iteration 수')
+    ap.add_argument('--cam_area_ramp_iters', type=int, default=0,
+                    help='CAM area loss weight의 선형 ramp iteration 수')
     adaptive_ns, remaining = ap.parse_known_args()
     sys.argv = [sys.argv[0]] + remaining
 
@@ -294,6 +451,26 @@ def parse_args():
     args = base_parse_args()
     for key, val in vars(adaptive_ns).items():
         setattr(args, key, val)
+    if args.cam_min_entropy < 0:
+        raise ValueError('--cam_min_entropy must be non-negative')
+    if args.cam_min_entropy > args.cam_target_entropy:
+        raise ValueError('--cam_min_entropy must be <= --cam_target_entropy')
+    if args.cam_entropy_min_stage < 0:
+        raise ValueError('--cam_entropy_min_stage must be non-negative')
+    if args.cam_entropy_warmup_iters < 0 or args.cam_entropy_ramp_iters < 0:
+        raise ValueError('CAM entropy warm-up/ramp iterations must be non-negative')
+    if args.lambda_cam_area < 0:
+        raise ValueError('--lambda_cam_area must be non-negative')
+    if not 0 <= args.cam_area_min <= args.cam_area_max <= 1:
+        raise ValueError('CAM area bounds must satisfy 0 <= min <= max <= 1')
+    if not 0 <= args.cam_area_threshold <= 1:
+        raise ValueError('--cam_area_threshold must be in [0, 1]')
+    if args.cam_area_temperature <= 0:
+        raise ValueError('--cam_area_temperature must be positive')
+    if args.cam_area_min_stage < 0:
+        raise ValueError('--cam_area_min_stage must be non-negative')
+    if args.cam_area_warmup_iters < 0 or args.cam_area_ramp_iters < 0:
+        raise ValueError('CAM area warm-up/ramp iterations must be non-negative')
     return args
 
 
@@ -306,6 +483,21 @@ def main():
           f"conf_abs={args.erase_conf_abs}  round_decay={args.erase_round_decay}")
     print(f"  start_conf={args.erase_start_conf}  min_stage={args.erase_min_stage}  "
           f"every={args.erase_every}  round_ratio(cam_erase_ratio)={args.cam_erase_ratio}")
+    print(f"  shape_min_stage={args.shape_min_stage}  "
+          f"shape_warmup_iters={args.shape_warmup_iters}  "
+          f"shape_ramp_iters={args.shape_ramp_iters}")
+    print(f"  cam_entropy_band=[{args.cam_min_entropy}, "
+          f"{args.cam_target_entropy}]")
+    print(f"  cam_entropy_min_stage={args.cam_entropy_min_stage}  "
+          f"warmup={args.cam_entropy_warmup_iters}  "
+          f"ramp={args.cam_entropy_ramp_iters}")
+    print(f"  cam_area=lambda{args.lambda_cam_area}  "
+          f"band=[{args.cam_area_min}, {args.cam_area_max}]  "
+          f"threshold={args.cam_area_threshold}  "
+          f"temperature={args.cam_area_temperature}")
+    print(f"  cam_area_min_stage={args.cam_area_min_stage}  "
+          f"warmup={args.cam_area_warmup_iters}  "
+          f"ramp={args.cam_area_ramp_iters}")
     print(f"  총 {args.total_images}장 생성 예정 "
           f"({num_batches} batches x {args.batch_size})")
 
