@@ -33,6 +33,7 @@ import sys
 
 import numpy as np
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
 
 from shapeq_coarse2fine_advanced4 import CoarseToFineGenerator, patch_shuffle
@@ -40,6 +41,54 @@ from shapeq_coarse2fine_advanced4 import CoarseToFineGenerator, patch_shuffle
 
 class AdaptiveEraseGenerator(CoarseToFineGenerator):
     """Adaptive erase, shape scheduling, CAM band loss를 적용한 생성기."""
+
+    def _setup_cam(self):
+        """Classifier가 실제 사용하는 stage4 feature에 CAM hook을 건다.
+
+        부모 구현은 모델에서 마지막 ``Conv2d``를 찾아 hook한다. pytorchcv
+        ResNet50에서 그 위치는 마지막 residual branch의 BN/add/ReLU *이전*
+        tensor이므로, GAP/FC가 실제로 받는 feature와 다르다. Adaptive 실험은
+        ``features.stage4`` 출력(BN + residual add + ReLU 이후 7x7 feature)을
+        사용하여 표준 CAM 정의와 맞춘다.
+        """
+        modules = dict(self.teacher_model.named_modules())
+        cam_layer_name = 'features.stage4'
+        if cam_layer_name not in modules:
+            candidates = [name for name in modules if name.endswith('stage4')]
+            raise ValueError(
+                f"CAM layer {cam_layer_name!r} not found; candidates={candidates}"
+            )
+
+        fc_layer = None
+        fc_layer_name = None
+        for name, module in self.teacher_model.named_modules():
+            if isinstance(module, nn.Linear):
+                fc_layer = module
+                fc_layer_name = name
+        if fc_layer is None:
+            raise ValueError('CAM setup requires a Linear classifier')
+
+        self._cam_features = None
+
+        def cam_hook(_module, _inputs, output):
+            if output.ndim != 4:
+                raise ValueError(
+                    f"CAM layer output must be BCHW, got shape={tuple(output.shape)}"
+                )
+            if output.shape[1] != fc_layer.in_features:
+                raise ValueError(
+                    'CAM channels must match classifier input features: '
+                    f'{output.shape[1]} vs {fc_layer.in_features}'
+                )
+            self._cam_features = output
+
+        self._cam_hook_handle = modules[cam_layer_name].register_forward_hook(
+            cam_hook)
+        self._fc_weights = fc_layer.weight
+
+        print(f"  CAM hook: classifier feature = {cam_layer_name}")
+        print(f"  CAM classifier: {fc_layer_name}")
+        print(f"  FC weights shape: {self._fc_weights.shape}")
 
     def __init__(self, args):
         super().__init__(args)
@@ -84,11 +133,11 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
         return cam_prob, centroids, coords_x, coords_y, cam_mass.squeeze(1)
 
     def _select_nearest_cam_anchors(self, image, labels, stage_idx, iteration):
-        """Jitter 없는 clean CAM에서 가장 가까운 3x3 anchor를 한 번 선택한다.
+        """Jitter 없는 clean CAM에서 anchor를 배치당 한 번 선택한다.
 
-        Anchor 좌표는 7x7 CAM의 가운데 세 위치(2,3,4번 cell)에 해당하는
-        1/3, 1/2, 2/3을 사용한다. 선택 결과는 해당 배치의 남은 stage 동안
-        고정되어 iteration별 hard assignment 전환을 막는다.
+        기본 모드는 1/3, 1/2, 2/3으로 구성한 nearest 3x3 anchor이고,
+        ``--cam_anchor_center_only``에서는 모든 샘플을 (0.5, 0.5)에 배정한다.
+        선택 결과는 해당 배치의 남은 stage 동안 고정된다.
         """
         args = self.args
         if not getattr(args, 'use_cam_anchor_grid', False):
@@ -117,15 +166,24 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
         finally:
             self.bn_matcher.enabled = previous_bn_enabled
 
-        values = torch.tensor(
-            [1.0 / 3.0, 0.5, 2.0 / 3.0],
-            device=image.device,
-            dtype=centroids.dtype,
-        )
-        # row-major: 좌상단부터 우하단까지 anchor#0 ... anchor#8.
-        anchors = torch.stack([
-            torch.stack((x, y)) for y in values for x in values
-        ])
+        center_only = bool(getattr(args, 'cam_anchor_center_only', False))
+        if center_only:
+            anchors = torch.full(
+                (1, 2), 0.5, device=image.device, dtype=centroids.dtype)
+            anchor_description = 'center-only anchor'
+            occupancy_description = 'center-only'
+        else:
+            values = torch.tensor(
+                [1.0 / 3.0, 0.5, 2.0 / 3.0],
+                device=image.device,
+                dtype=centroids.dtype,
+            )
+            # row-major: 좌상단부터 우하단까지 anchor#0 ... anchor#8.
+            anchors = torch.stack([
+                torch.stack((x, y)) for y in values for x in values
+            ])
+            anchor_description = 'nearest 3x3 anchor'
+            occupancy_description = 'row-major 3x3'
         # ReLU CAM이 완전히 0인 드문 샘플은 (0,0)을 실제 무게중심으로
         # 오인하지 않고 중앙 anchor로 보낸다.
         valid_cam = cam_mass > 1e-8
@@ -139,8 +197,9 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
         self._cam_anchor_source_centroids = centroids.detach()
         self._cam_anchor_selection_stage = stage_idx
 
-        occupancy = torch.bincount(indices, minlength=9).detach().cpu().tolist()
-        print(f"\n  [CAM Anchor] clean CAM 기준 nearest 3x3 anchor 고정 "
+        occupancy = torch.bincount(
+            indices, minlength=anchors.shape[0]).detach().cpu().tolist()
+        print(f"\n  [CAM Anchor] clean CAM 기준 {anchor_description} 고정 "
               f"(stage={stage_idx}, iter={iteration})")
         for sample_idx, (centroid, anchor, anchor_idx) in enumerate(zip(
                 centroids.detach().cpu(),
@@ -151,7 +210,7 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
                   f"centroid=({centroid[0]:.3f},{centroid[1]:.3f}) -> "
                   f"anchor#{int(anchor_idx)}=({anchor[0]:.3f},{anchor[1]:.3f}), "
                   f"distance={distance:.3f}")
-        print(f"    occupancy(row-major 3x3)={occupancy}")
+        print(f"    occupancy({occupancy_description})={occupancy}")
 
     def _cam_anchor_blend_weight(self, stage_idx, iteration):
         """선택 stage에서는 CAM-area ramp, 이후 stage에서는 1을 반환한다."""
@@ -633,6 +692,8 @@ def parse_args():
     ap.add_argument('--use_cam_anchor_grid', action='store_true',
                     help='clean CAM 무게중심을 nearest 3x3 safe anchor에 한 번 고정하고, '
                          'CAM-area ramp로 anchor compactness를 적용')
+    ap.add_argument('--cam_anchor_center_only', action='store_true',
+                    help='3x3 nearest assignment 대신 모든 CAM anchor를 (0.5,0.5)로 고정')
     adaptive_ns, remaining = ap.parse_known_args()
     sys.argv = [sys.argv[0]] + remaining
 
@@ -641,6 +702,9 @@ def parse_args():
     args = base_parse_args()
     for key, val in vars(adaptive_ns).items():
         setattr(args, key, val)
+    if args.cam_anchor_center_only:
+        # center-only도 동일한 anchor compactness 경로를 재사용한다.
+        args.use_cam_anchor_grid = True
     if args.cam_min_entropy < 0:
         raise ValueError('--cam_min_entropy must be non-negative')
     if args.cam_min_entropy > args.cam_target_entropy:
@@ -688,8 +752,11 @@ def main():
     print(f"  cam_area_min_stage={args.cam_area_min_stage}  "
           f"warmup={args.cam_area_warmup_iters}  "
           f"ramp={args.cam_area_ramp_iters}  ramp_once=True")
+    anchor_description = ('center-only (0.5, 0.5)'
+                          if args.cam_anchor_center_only
+                          else 'nearest [1/3, 1/2, 2/3]^2')
     print(f"  cam_anchor_grid={args.use_cam_anchor_grid}  "
-          f"anchors=[1/3, 1/2, 2/3]^2  "
+          f"anchors={anchor_description}  "
           f"selection=clean@stage{args.cam_area_min_stage}/"
           f"iter{args.cam_area_warmup_iters}")
     print(f"  총 {args.total_images}장 생성 예정 "

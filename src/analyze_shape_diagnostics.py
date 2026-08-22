@@ -2,8 +2,8 @@
 """Post-hoc shape diagnostics for generated individual images.
 
 The script does not optimize images or assign semantic A/B/C/D grades.  It
-compares human grades with three teacher-side signals: stage3 Grad-CAM, the
-generator-compatible last-conv CAM, and patch-occlusion sensitivity.
+compares human grades with stage3 Grad-CAM, the true classifier-input CAM, the
+legacy generator last-conv CAM, and patch-occlusion sensitivity.
 
 Run from ``ShapeQ``; see ``--help`` for all options.
 """
@@ -36,6 +36,8 @@ CSV_FIELDS = [
     "target_probability", "cam_height", "cam_width", "cam_centroid_x",
     "cam_centroid_y", "cam_border_mass", "cam_bbox_x0", "cam_bbox_y0",
     "cam_bbox_x1", "cam_bbox_y1", "cam_bbox_touches_border",
+    "surrogate_cam_border_mass", "surrogate_cam_bbox_touches_border",
+    "true_surrogate_cam_cosine",
     "occlusion_positive_cells", "occlusion_effective_cells",
     "occlusion_top1_share", "occlusion_spatial_variance",
     "occlusion_max_logit_drop", "occlusion_mean_positive_drop",
@@ -56,6 +58,8 @@ def parse_args():
     parser.add_argument("--target_class", type=int, default=None,
                         help="If omitted, infer classNNNN from each filename.")
     parser.add_argument("--gradcam_layer", default="features.stage3")
+    parser.add_argument("--classifier_feature_layer", default="features.stage4",
+                        help="Feature map fed to GAP/Linear for standard CAM.")
     parser.add_argument("--pattern", default="synthetic_class*_img*.png")
     parser.add_argument("--max_images", type=int, default=0,
                         help="Per-directory limit; 0 means all.")
@@ -97,17 +101,22 @@ def find_last(model, module_type):
 
 
 class FeatureCapture:
-    def __init__(self, model, gradcam_layer):
+    def __init__(self, model, gradcam_layer, classifier_feature_layer):
         modules = dict(model.named_modules())
-        if gradcam_layer not in modules:
-            candidates = [name for name in modules if name.endswith("stage3")]
-            raise ValueError(f"Missing layer {gradcam_layer!r}; candidates={candidates}")
+        for requested, suffix in ((gradcam_layer, "stage3"),
+                                  (classifier_feature_layer, "stage4")):
+            if requested not in modules:
+                candidates = [name for name in modules if name.endswith(suffix)]
+                raise ValueError(f"Missing layer {requested!r}; candidates={candidates}")
         self.last_conv_name, last_conv = find_last(model, nn.Conv2d)
         self.last_linear_name, self.classifier = find_last(model, nn.Linear)
         self.gradcam_activation = None
+        self.classifier_activation = None
         self.last_conv_activation = None
         self.handles = [
             modules[gradcam_layer].register_forward_hook(self._capture_stage),
+            modules[classifier_feature_layer].register_forward_hook(
+                self._capture_classifier_feature),
             last_conv.register_forward_hook(self._capture_last),
         ]
 
@@ -117,8 +126,12 @@ class FeatureCapture:
     def _capture_last(self, _module, _inputs, output):
         self.last_conv_activation = output
 
+    def _capture_classifier_feature(self, _module, _inputs, output):
+        self.classifier_activation = output
+
     def clear(self):
         self.gradcam_activation = None
+        self.classifier_activation = None
         self.last_conv_activation = None
 
     def close(self):
@@ -181,7 +194,9 @@ def compute_cams(model, capture, image, target):
     logits = model(grad_input)
     if not 0 <= target < logits.shape[1]:
         raise ValueError(f"target {target} outside [0, {logits.shape[1] - 1}]")
-    if capture.gradcam_activation is None or capture.last_conv_activation is None:
+    if (capture.gradcam_activation is None
+            or capture.classifier_activation is None
+            or capture.last_conv_activation is None):
         raise RuntimeError("Feature hook did not run")
     gradient = torch.autograd.grad(
         logits[:, target].sum(), capture.gradcam_activation
@@ -189,14 +204,21 @@ def compute_cams(model, capture, image, target):
     weights = gradient.mean((2, 3), keepdim=True)
     gradcam = F.relu((weights * capture.gradcam_activation).sum(1))
     class_weights = capture.classifier.weight[target].view(1, -1, 1, 1)
-    if class_weights.shape[1] != capture.last_conv_activation.shape[1]:
+    if (class_weights.shape[1] != capture.classifier_activation.shape[1]
+            or class_weights.shape[1] != capture.last_conv_activation.shape[1]):
         raise ValueError(
-            "Last-conv channels do not match classifier input features: "
-            f"{capture.last_conv_activation.shape[1]} vs {class_weights.shape[1]}"
+            "CAM channels do not match classifier input features: "
+            f"stage4={capture.classifier_activation.shape[1]}, "
+            f"last_conv={capture.last_conv_activation.shape[1]}, "
+            f"classifier={class_weights.shape[1]}"
         )
-    last_cam = F.relu((capture.last_conv_activation * class_weights).sum(1))
-    return (logits.detach(), normalize_map(gradcam), normalize_map(last_cam),
-            last_cam.detach())
+    true_cam = F.relu((capture.classifier_activation * class_weights).sum(1))
+    surrogate_cam = F.relu((capture.last_conv_activation * class_weights).sum(1))
+    return (
+        logits.detach(), normalize_map(gradcam),
+        normalize_map(true_cam), true_cam.detach(),
+        normalize_map(surrogate_cam), surrogate_cam.detach(),
+    )
 
 
 def positions(length, patch, stride):
@@ -284,6 +306,14 @@ def cam_geometry(cam, threshold, border_width):
     }
 
 
+def cam_cosine(first, second):
+    first = first.flatten().float()
+    second = second.flatten().float()
+    if first.norm().item() == 0 or second.norm().item() == 0:
+        return 0.0
+    return F.cosine_similarity(first[None], second[None]).item()
+
+
 def colorize(array):
     x = np.clip(array.astype(np.float32), 0, 1)
     red = np.clip(1.5 - np.abs(4 * x - 3), 0, 1)
@@ -304,7 +334,8 @@ def labeled(image, text):
     return canvas
 
 
-def diagnostic_row(pil, rgb, gradcam, last_cam, occlusion, title, alpha):
+def diagnostic_row(pil, rgb, gradcam, true_cam, surrogate_cam, occlusion,
+                   title, alpha):
     height, width = rgb.shape[:2]
     def resize(array):
         tensor = torch.from_numpy(array)[None, None]
@@ -313,11 +344,14 @@ def diagnostic_row(pil, rgb, gradcam, last_cam, occlusion, title, alpha):
     panels = [
         labeled(pil, title),
         labeled(overlay(rgb, resize(gradcam), alpha), "Grad-CAM stage3"),
-        labeled(overlay(rgb, resize(last_cam), alpha), "CAM last conv"),
+        labeled(overlay(rgb, resize(true_cam), alpha), "CAM stage4 (true)"),
+        labeled(overlay(rgb, resize(surrogate_cam), alpha),
+                "CAM last conv (legacy)"),
         labeled(overlay(rgb, occlusion, alpha), "Occlusion logit drop"),
     ]
     gap = 2
-    row = Image.new("RGB", (sum(p.width for p in panels) + gap * 3,
+    row = Image.new("RGB", (sum(p.width for p in panels)
+                            + gap * (len(panels) - 1),
                             panels[0].height), (32, 32, 32))
     x = 0
     for panel in panels:
@@ -341,28 +375,41 @@ def stack_rows(rows):
 def analyze_one(model, capture, path, source, args, mean, std, device):
     target = infer_class(path, args.target_class)
     pil, rgb, image = load_image(path, args.img_size, mean, std, device)
-    logits, gradcam, last_cam, last_cam_raw = compute_cams(
+    (logits, gradcam, true_cam, true_cam_raw,
+     surrogate_cam, surrogate_cam_raw) = compute_cams(
         model, capture, image, target)
     probability = torch.softmax(logits, 1)[0, target].item()
     predicted = int(logits.argmax(1).item())
     drops, occ_heat, occ_metrics, ys, xs = compute_occlusion(
         model, image, target, args.occlusion_patch, args.occlusion_stride,
         args.occlusion_batch_size)
+    true_geometry = cam_geometry(
+        true_cam_raw[0], args.cam_threshold, args.border_width)
+    surrogate_geometry = cam_geometry(
+        surrogate_cam_raw[0], args.cam_threshold, args.border_width)
     row = {
         "source": source, "image": path.name, "target_class": target,
         "predicted_class": predicted, "target_logit": logits[0, target].item(),
         "target_probability": probability,
-        **cam_geometry(last_cam_raw[0], args.cam_threshold, args.border_width),
+        **true_geometry,
+        "surrogate_cam_border_mass": surrogate_geometry["cam_border_mass"],
+        "surrogate_cam_bbox_touches_border":
+            surrogate_geometry["cam_bbox_touches_border"],
+        "true_surrogate_cam_cosine": cam_cosine(
+            true_cam_raw[0], surrogate_cam_raw[0]),
         **occ_metrics,
     }
     visual = diagnostic_row(
-        pil, rgb, gradcam[0].cpu().numpy(), last_cam[0].cpu().numpy(),
-        occ_heat.cpu().numpy(), f"{path.name} p={probability:.3f} pred={predicted}",
+        pil, rgb, gradcam[0].cpu().numpy(), true_cam[0].cpu().numpy(),
+        surrogate_cam[0].cpu().numpy(), occ_heat.cpu().numpy(),
+        f"{path.name} p={probability:.3f} pred={predicted}",
         args.overlay_alpha)
     raw = {
         "gradcam_stage3": gradcam[0].cpu().numpy(),
-        "cam_last_conv": last_cam[0].cpu().numpy(),
-        "cam_last_conv_raw": last_cam_raw[0].cpu().numpy(),
+        "cam_stage4": true_cam[0].cpu().numpy(),
+        "cam_stage4_raw": true_cam_raw[0].cpu().numpy(),
+        "cam_last_conv_legacy": surrogate_cam[0].cpu().numpy(),
+        "cam_last_conv_legacy_raw": surrogate_cam_raw[0].cpu().numpy(),
         "occlusion_logit_drop": drops.cpu().numpy(),
         "occlusion_heat": occ_heat.cpu().numpy(),
         "occlusion_y": np.asarray(ys), "occlusion_x": np.asarray(xs),
@@ -379,8 +426,13 @@ def main():
     model = ptcv_get_model(args.model_name, pretrained=True).to(device).eval()
     for parameter in model.parameters():
         parameter.requires_grad_(False)
-    capture = FeatureCapture(model, args.gradcam_layer)
-    print(f"Grad-CAM={args.gradcam_layer}; last CAM={capture.last_conv_name}")
+    capture = FeatureCapture(
+        model, args.gradcam_layer, args.classifier_feature_layer)
+    print(
+        f"Grad-CAM={args.gradcam_layer}; "
+        f"true CAM={args.classifier_feature_layer}; "
+        f"legacy CAM={capture.last_conv_name}"
+    )
     mean_values, std_values = NORMALIZATION[args.dataset]
     mean = torch.tensor(mean_values, device=device)[None, :, None, None]
     std = torch.tensor(std_values, device=device)[None, :, None, None]
