@@ -135,8 +135,8 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
     def _select_nearest_cam_anchors(self, image, labels, stage_idx, iteration):
         """Jitter 없는 clean CAM에서 anchor를 배치당 한 번 선택한다.
 
-        기본 모드는 1/3, 1/2, 2/3으로 구성한 nearest 3x3 anchor이고,
-        ``--cam_anchor_center_only``에서는 모든 샘플을 (0.5, 0.5)에 배정한다.
+        1/3, 1/2, 2/3으로 구성한 3x3 anchor 중 clean CAM 무게중심에
+        가장 가까운 위치를 선택한다.
         선택 결과는 해당 배치의 남은 stage 동안 고정된다.
         """
         args = self.args
@@ -166,24 +166,15 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
         finally:
             self.bn_matcher.enabled = previous_bn_enabled
 
-        center_only = bool(getattr(args, 'cam_anchor_center_only', False))
-        if center_only:
-            anchors = torch.full(
-                (1, 2), 0.5, device=image.device, dtype=centroids.dtype)
-            anchor_description = 'center-only anchor'
-            occupancy_description = 'center-only'
-        else:
-            values = torch.tensor(
-                [1.0 / 3.0, 0.5, 2.0 / 3.0],
-                device=image.device,
-                dtype=centroids.dtype,
-            )
-            # row-major: 좌상단부터 우하단까지 anchor#0 ... anchor#8.
-            anchors = torch.stack([
-                torch.stack((x, y)) for y in values for x in values
-            ])
-            anchor_description = 'nearest 3x3 anchor'
-            occupancy_description = 'row-major 3x3'
+        values = torch.tensor(
+            [1.0 / 3.0, 0.5, 2.0 / 3.0],
+            device=image.device,
+            dtype=centroids.dtype,
+        )
+        # row-major: 좌상단부터 우하단까지 anchor#0 ... anchor#8.
+        anchors = torch.stack([
+            torch.stack((x, y)) for y in values for x in values
+        ])
         # ReLU CAM이 완전히 0인 드문 샘플은 (0,0)을 실제 무게중심으로
         # 오인하지 않고 중앙 anchor로 보낸다.
         valid_cam = cam_mass > 1e-8
@@ -199,7 +190,7 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
 
         occupancy = torch.bincount(
             indices, minlength=anchors.shape[0]).detach().cpu().tolist()
-        print(f"\n  [CAM Anchor] clean CAM 기준 {anchor_description} 고정 "
+        print(f"\n  [CAM Anchor] clean CAM 기준 nearest 3x3 anchor 고정 "
               f"(stage={stage_idx}, iter={iteration})")
         for sample_idx, (centroid, anchor, anchor_idx) in enumerate(zip(
                 centroids.detach().cpu(),
@@ -210,7 +201,7 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
                   f"centroid=({centroid[0]:.3f},{centroid[1]:.3f}) -> "
                   f"anchor#{int(anchor_idx)}=({anchor[0]:.3f},{anchor[1]:.3f}), "
                   f"distance={distance:.3f}")
-        print(f"    occupancy({occupancy_description})={occupancy}")
+        print(f"    occupancy(row-major 3x3)={occupancy}")
 
     def _cam_anchor_blend_weight(self, stage_idx, iteration):
         """선택 stage에서는 CAM-area ramp, 이후 stage에서는 1을 반환한다."""
@@ -692,8 +683,6 @@ def parse_args():
     ap.add_argument('--use_cam_anchor_grid', action='store_true',
                     help='clean CAM 무게중심을 nearest 3x3 safe anchor에 한 번 고정하고, '
                          'CAM-area ramp로 anchor compactness를 적용')
-    ap.add_argument('--cam_anchor_center_only', action='store_true',
-                    help='3x3 nearest assignment 대신 모든 CAM anchor를 (0.5,0.5)로 고정')
     adaptive_ns, remaining = ap.parse_known_args()
     sys.argv = [sys.argv[0]] + remaining
 
@@ -702,9 +691,6 @@ def parse_args():
     args = base_parse_args()
     for key, val in vars(adaptive_ns).items():
         setattr(args, key, val)
-    if args.cam_anchor_center_only:
-        # center-only도 동일한 anchor compactness 경로를 재사용한다.
-        args.use_cam_anchor_grid = True
     if args.cam_min_entropy < 0:
         raise ValueError('--cam_min_entropy must be non-negative')
     if args.cam_min_entropy > args.cam_target_entropy:
@@ -752,11 +738,8 @@ def main():
     print(f"  cam_area_min_stage={args.cam_area_min_stage}  "
           f"warmup={args.cam_area_warmup_iters}  "
           f"ramp={args.cam_area_ramp_iters}  ramp_once=True")
-    anchor_description = ('center-only (0.5, 0.5)'
-                          if args.cam_anchor_center_only
-                          else 'nearest [1/3, 1/2, 2/3]^2')
     print(f"  cam_anchor_grid={args.use_cam_anchor_grid}  "
-          f"anchors={anchor_description}  "
+          f"anchors=nearest [1/3, 1/2, 2/3]^2  "
           f"selection=clean@stage{args.cam_area_min_stage}/"
           f"iter{args.cam_area_warmup_iters}")
     print(f"  총 {args.total_images}장 생성 예정 "
