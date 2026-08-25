@@ -84,7 +84,7 @@ echo "[repickle] reusing existing symlinks: $(ls "${CLEAN_DIR}" 2>/dev/null | wc
 
 # 2) PNG -> SynQ pickle
 echo "[repickle] converting PNG -> SynQ pickles"
-python "${SRC_ROOT}/scripts/make_synq_pickle.py" \
+python "${SRC_ROOT}/make_synq_pickle.py" \
   --image_root "${CLEAN_DIR}" \
   --output_dir "${PICKLE_OUT}" \
   --prefix "${PICKLE_PREFIX}" \

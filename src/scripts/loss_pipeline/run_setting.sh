@@ -75,7 +75,7 @@ python -u shapeq_coarse2fine_multistage.py \
 # [2] PNG -> SynQ pickle 샤딩
 # ---------------------------------------------------------------------------
 echo ">>> [2/4] pickle 패키징 ($(date '+%F %T'))"
-python -u scripts/make_synq_pickle.py \
+python -u make_synq_pickle.py \
     --image_root "${GEN_OUT}/final" \
     --output_dir "${PKL_DIR}" \
     --prefix "${PKL_PREFIX}" \

@@ -73,7 +73,7 @@ if [ "${NEED_PICKLE}" = "1" ]; then
     echo ">>> [2/3] pickle 패키징 ($(date '+%F %T'))  이미지 ${N_IMG}장"
     [ "${N_IMG}" -gt 0 ] || { echo "이미지가 0장입니다: ${IMG_ROOT}"; exit 1; }
 
-    python -u scripts/make_synq_pickle.py \
+    python -u make_synq_pickle.py \
         --image_root "${IMG_ROOT}" \
         --output_dir "${PKL_DIR}" \
         --prefix "${PKL_PREFIX}" \

@@ -144,7 +144,7 @@ if [[ ${linked} -eq 0 ]]; then
 fi
 
 echo "[gen] converting PNG -> SynQ pickles"
-python "${SRC_ROOT}/scripts/make_synq_pickle.py" \
+python "${SRC_ROOT}/make_synq_pickle.py" \
   --image_root "${CLEAN_DIR}" \
   --output_dir "${PICKLE_OUT}" \
   --prefix "${PICKLE_PREFIX}" \

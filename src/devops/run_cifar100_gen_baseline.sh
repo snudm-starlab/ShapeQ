@@ -3,7 +3,7 @@
 #
 # Wraps:
 #   - generate_synthetic_images_twostage.py   (image generation)
-#   - scripts/make_synq_pickle.py             (PNG -> SynQ-compatible pickles)
+#   - make_synq_pickle.py                     (PNG -> SynQ-compatible pickles)
 #   - devops/parse_gen_log.py                 (loss_history_batch*.txt -> CSV)
 #
 # Defaults come from devops/config.env. Just run:
@@ -151,7 +151,7 @@ if [[ ${linked} -eq 0 ]]; then
 fi
 
 echo "[gen] converting PNG -> SynQ pickles"
-python "${SRC_ROOT}/scripts/make_synq_pickle.py" \
+python "${SRC_ROOT}/make_synq_pickle.py" \
   --image_root "${CLEAN_DIR}" \
   --output_dir "${PICKLE_OUT}" \
   --prefix "${PICKLE_PREFIX}" \
