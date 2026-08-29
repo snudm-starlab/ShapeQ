@@ -44,6 +44,14 @@ EDGE_MODE="${EDGE_MODE:-contour}"
 EDGE_DIRECTION_W="${EDGE_DIRECTION_W:-1.0}"
 EDGE_ISOLATION_W="${EDGE_ISOLATION_W:-0.5}"
 EDGE_MULTISCALE_W="${EDGE_MULTISCALE_W:-0.5}"
+SOFT_CAM_EDGE="${SOFT_CAM_EDGE:-1}"
+SOFT_CAM_THRESHOLD="${SOFT_CAM_THRESHOLD:-0.35}"
+SOFT_CAM_TEMPERATURE="${SOFT_CAM_TEMPERATURE:-0.12}"
+SOFT_CAM_DILATION="${SOFT_CAM_DILATION:-15}"
+SOFT_CAM_EMA="${SOFT_CAM_EMA:-0.8}"
+# 우선 metric-only. 충돌 확인 후 0보다 크게 설정해 외부 edge를 억제한다.
+EDGE_BG_WEIGHT="${EDGE_BG_WEIGHT:-0.0}"
+EDGE_BG_MAX_RATIO="${EDGE_BG_MAX_RATIO:-0.65}"
 L_CAM="${L_CAM:-0.0}"   # entropy loss; fixed-area 실험에서는 off
 E_CAM_MIN="${E_CAM_MIN:-2.5}"; E_CAM="${E_CAM:-3.0}"; E_EDGE="${E_EDGE:-8.7}"
 CAM_ENTROPY_MIN_STAGE="${CAM_ENTROPY_MIN_STAGE:-1}"
@@ -83,6 +91,8 @@ echo "  stages=${STAGES_RES} iters=${STAGES_ITERS}  class=${TARGET_CLASS}"
 echo "  lr=${LR} bn_patience=${BN_PATIENCE}"
 echo "  shape=${L_SHAPE} patch=${PATCH} cam=${L_CAM}/H[${E_CAM_MIN},${E_CAM}] cam_compact=${L_CAM_COMPACT} tv=${L_TV}"
 echo "  edge=${L_EDGE} mode=${EDGE_MODE} dir/iso/ms=${EDGE_DIRECTION_W}/${EDGE_ISOLATION_W}/${EDGE_MULTISCALE_W} legacy_entropy_target=${E_EDGE}"
+echo "  soft_cam_edge=${SOFT_CAM_EDGE} threshold/temp/dilate/ema=${SOFT_CAM_THRESHOLD}/${SOFT_CAM_TEMPERATURE}/${SOFT_CAM_DILATION}/${SOFT_CAM_EMA}"
+echo "  edge_bg_weight=${EDGE_BG_WEIGHT} max_ratio=${EDGE_BG_MAX_RATIO} (0=metric-only)"
 echo "  shape_min_stage=${SHAPE_MIN_STAGE} warmup=${SHAPE_WARMUP_ITERS} ramp=${SHAPE_RAMP_ITERS}"
 echo "  cam_entropy_min_stage=${CAM_ENTROPY_MIN_STAGE} warmup=${CAM_ENTROPY_WARMUP_ITERS} ramp=${CAM_ENTROPY_RAMP_ITERS}"
 echo "  cam_area=${L_CAM_AREA}/A[${CAM_AREA_MIN},${CAM_AREA_MAX}] threshold=${CAM_AREA_THRESHOLD} temperature=${CAM_AREA_TEMPERATURE}"
@@ -96,6 +106,11 @@ echo "=============================================================="
 CAM_ANCHOR_ARGS=()
 if [[ "${USE_CAM_ANCHOR_GRID}" == "1" ]]; then
     CAM_ANCHOR_ARGS+=(--use_cam_anchor_grid)
+fi
+
+SOFT_CAM_ARGS=()
+if [[ "${SOFT_CAM_EDGE}" == "1" ]]; then
+    SOFT_CAM_ARGS+=(--use_soft_cam_edge)
 fi
 
 CUDA_VISIBLE_DEVICES="${GPU}" python -u shapeq_adaptive_erase.py \
@@ -112,6 +127,13 @@ CUDA_VISIBLE_DEVICES="${GPU}" python -u shapeq_adaptive_erase.py \
     --edge_direction_weight "${EDGE_DIRECTION_W}" \
     --edge_isolation_weight "${EDGE_ISOLATION_W}" \
     --edge_multiscale_weight "${EDGE_MULTISCALE_W}" \
+    "${SOFT_CAM_ARGS[@]}" \
+    --soft_cam_threshold "${SOFT_CAM_THRESHOLD}" \
+    --soft_cam_temperature "${SOFT_CAM_TEMPERATURE}" \
+    --soft_cam_dilation "${SOFT_CAM_DILATION}" \
+    --soft_cam_ema_decay "${SOFT_CAM_EMA}" \
+    --edge_background_weight "${EDGE_BG_WEIGHT}" \
+    --edge_background_max_ratio "${EDGE_BG_MAX_RATIO}" \
     --lambda_cam "${L_CAM}" --cam_min_entropy "${E_CAM_MIN}" \
     --cam_entropy_min_stage "${CAM_ENTROPY_MIN_STAGE}" \
     --cam_entropy_warmup_iters "${CAM_ENTROPY_WARMUP_ITERS}" \
@@ -144,4 +166,5 @@ echo ""
 echo "완료. 확인:"
 echo "  - 로그의 'AdvErase(...,hist=0:n0,1:n1,...)'로 샘플별 round 분포 확인"
 echo "  - ${OUT}/stageX_.../cam/ (camoverlay=erase전, erased_camoverlay=erase후, mask)"
+echo "  - cam/softcam_union_iter*.png와 로그 softA/bgR/bgL로 soft CAM 확인"
 echo "  - loss_history_batch0000.txt 의 erase_rounds_* / erase_round_hist 컬럼"

@@ -36,6 +36,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torchvision.utils import save_image
 
 from shapeq_coarse2fine_advanced4 import CoarseToFineGenerator, patch_shuffle
 
@@ -94,6 +95,7 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
     def __init__(self, args):
         super().__init__(args)
         self._reset_cam_anchor_state()
+        self._reset_soft_cam_state()
 
     def _reset_cam_anchor_state(self):
         """배치마다 nearest-anchor 선택 상태를 초기화한다."""
@@ -109,7 +111,118 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
         # 같은 generator 인스턴스로 여러 batch를 생성하므로 이전 batch의
         # anchor가 다음 batch에 재사용되지 않도록 명시적으로 초기화한다.
         self._reset_cam_anchor_state()
+        self._reset_soft_cam_state()
         return super().optimize(batch_idx=batch_idx)
+
+    def _reset_soft_cam_state(self):
+        """배치 사이에서 soft-CAM union/EMA가 섞이지 않도록 초기화한다."""
+        self._soft_cam_ema = None
+        self._soft_cam_current_union = None
+        self._last_soft_cam_area = 0.0
+        self._last_edge_background_ratio = 0.0
+        self._last_edge_background_loss = 0.0
+
+    def _cam_to_soft_image_mask(self, cam, image_size):
+        """ReLU CAM을 differentiable threshold 기반 soft image mask로 변환.
+
+        반환 mask는 CAM 자체로 gradient를 역전파하지 않도록 detach한다.
+        이는 edge loss가 CAM 값을 조작해 mask만 넓히는 우회해를 막는다.
+        """
+        cam = cam.detach().clamp_min(0.0)
+        peak = cam.flatten(1).amax(dim=1, keepdim=True)
+        cam_normalized = cam.flatten(1) / (peak + 1e-8)
+        cam_normalized = cam_normalized.view_as(cam)
+
+        threshold = float(getattr(self.args, 'soft_cam_threshold', 0.35))
+        temperature = float(getattr(self.args, 'soft_cam_temperature', 0.12))
+        soft_mask = torch.sigmoid(
+            (cam_normalized - threshold) / temperature).unsqueeze(1)
+        valid = (peak > 1e-8).to(soft_mask.dtype).view(-1, 1, 1, 1)
+        soft_mask = soft_mask * valid
+        soft_mask = F.interpolate(
+            soft_mask, size=image_size, mode='bilinear', align_corners=False)
+
+        dilation = int(getattr(self.args, 'soft_cam_dilation', 0))
+        if dilation > 1:
+            if dilation % 2 == 0:
+                dilation += 1
+            soft_mask = F.max_pool2d(
+                soft_mask, kernel_size=dilation, stride=1,
+                padding=dilation // 2)
+        return soft_mask.clamp(0.0, 1.0).detach()
+
+    def _start_soft_cam_union(self, image, labels):
+        """현재 clean CAM과 이전 iteration EMA로 edge용 mask를 만든다."""
+        if not getattr(self.args, 'use_soft_cam_edge', False):
+            self._soft_cam_current_union = None
+            self._last_soft_cam_area = 0.0
+            return None
+
+        # main-path CAM은 random jitter 좌표에 있으므로 원본 image의 edge와
+        # 직접 정렬되지 않는다. BN matcher를 오염시키지 않는 clean forward로
+        # 좌표가 정확히 맞는 detached mask를 만든다.
+        previous_bn_enabled = self.bn_matcher.enabled
+        self.bn_matcher.enabled = False
+        try:
+            with torch.no_grad():
+                _ = self.teacher_model(image.detach())
+                clean_cam = self._get_cam_heatmap(labels)
+                clean_mask = self._cam_to_soft_image_mask(
+                    clean_cam, image.shape[-2:])
+        finally:
+            self.bn_matcher.enabled = previous_bn_enabled
+        self._soft_cam_current_union = clean_mask.clone()
+
+        if (self._soft_cam_ema is not None
+                and self._soft_cam_ema.shape == clean_mask.shape):
+            edge_mask = torch.maximum(clean_mask, self._soft_cam_ema)
+        else:
+            edge_mask = clean_mask
+        self._last_soft_cam_area = edge_mask.mean().item()
+        return edge_mask.detach()
+
+    def _accumulate_soft_cam_round(self, cam, sample_indices, image_size):
+        """유효한 erase round CAM을 원래 배치 위치의 soft union에 누적."""
+        if (not getattr(self.args, 'use_soft_cam_edge', False)
+                or self._soft_cam_current_union is None):
+            return
+        round_mask = self._cam_to_soft_image_mask(cam, image_size)
+        previous = self._soft_cam_current_union.index_select(0, sample_indices)
+        self._soft_cam_current_union[sample_indices] = torch.maximum(
+            previous, round_mask)
+
+    def _finalize_soft_cam_union(self):
+        """이번 iteration union을 EMA에 저장해 다음 iteration에서 사용."""
+        current = self._soft_cam_current_union
+        if current is None:
+            return
+        decay = float(getattr(self.args, 'soft_cam_ema_decay', 0.8))
+        if self._soft_cam_ema is None or self._soft_cam_ema.shape != current.shape:
+            self._soft_cam_ema = current.detach().clone()
+        else:
+            self._soft_cam_ema.mul_(decay).add_(current.detach(), alpha=1.0 - decay)
+
+    def _save_cam_visualization(self, latent, labels, stage_idx, resolution,
+                                iteration):
+        """기존 CAM 시각화와 함께 실제 edge용 soft union mask를 저장."""
+        super()._save_cam_visualization(
+            latent, labels, stage_idx, resolution, iteration)
+        if self._soft_cam_ema is None:
+            return
+        cam_dir = os.path.join(
+            self.args.output_dir,
+            f'stage{stage_idx}_{resolution}x{resolution}',
+            'cam',
+        )
+        os.makedirs(cam_dir, exist_ok=True)
+        soft_mask_vis = self._soft_cam_ema.detach().cpu().expand(
+            -1, 3, -1, -1).clamp(0, 1)
+        save_image(
+            soft_mask_vis,
+            os.path.join(cam_dir, f'softcam_union_iter{iteration:05d}.png'),
+            nrow=8,
+            padding=2,
+        )
 
     @staticmethod
     def _cam_probability_and_centroid(features, weights):
@@ -374,12 +487,16 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
         return grad_x, grad_y, magnitude
 
     @staticmethod
-    def _edge_direction_and_isolation_loss(grad_x, grad_y, magnitude):
+    def _edge_direction_and_isolation_loss(
+            grad_x, grad_y, magnitude, spatial_weight=None):
         """Penalize broken orientation and edge pixels without edge neighbors."""
         eps = 1e-8
         grad_norm = torch.sqrt(grad_x.pow(2) + grad_y.pow(2) + eps)
         unit_x = grad_x / grad_norm
         unit_y = grad_y / grad_norm
+
+        if spatial_weight is None:
+            spatial_weight = torch.ones_like(magnitude)
 
         direction_sum = magnitude.new_zeros(())
         direction_weight = magnitude.new_zeros(())
@@ -392,7 +509,10 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
                  (slice(None), slice(None), slice(1, None), slice(None)))):
             dot = (unit_x[current] * unit_x[neighbor]
                    + unit_y[current] * unit_y[neighbor])
-            pair_weight = magnitude[current] * magnitude[neighbor]
+            region_weight = 0.5 * (
+                spatial_weight[current] + spatial_weight[neighbor])
+            pair_weight = (
+                magnitude[current] * magnitude[neighbor] * region_weight)
             direction_sum = direction_sum + (
                 pair_weight * (1.0 - dot.pow(2))).sum()
             direction_weight = direction_weight + pair_weight.sum()
@@ -414,11 +534,13 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
         neighbor_max = torch.stack(neighbors, dim=0).amax(dim=0)
         isolated_fraction = torch.clamp(
             (magnitude - neighbor_max) / (magnitude + eps), min=0.0)
+        weighted_magnitude = magnitude * spatial_weight
         isolation_loss = (
-            magnitude * isolated_fraction).sum() / (magnitude.sum() + eps)
+            weighted_magnitude * isolated_fraction).sum() / (
+                weighted_magnitude.sum() + eps)
         return direction_loss, isolation_loss
 
-    def compute_edge_concentration_loss(self, image):
+    def compute_edge_concentration_loss(self, image, spatial_mask=None):
         """Select legacy entropy or multi-scale contour continuity loss.
 
         The original entropy implementation remains untouched in the parent
@@ -430,6 +552,8 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
             self._last_edge_direction = 0.0
             self._last_edge_isolation = 0.0
             self._last_edge_multiscale = 0.0
+            self._last_edge_background_ratio = 0.0
+            self._last_edge_background_loss = 0.0
             return super().compute_edge_concentration_loss(image)
 
         # Work in display-pixel space so ImageNet channel normalization does
@@ -444,15 +568,25 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
         direction_terms = []
         isolation_terms = []
         magnitudes = []
+        scale_masks = []
         for scale in (1, 2, 4):
             gray_scale = (gray if scale == 1 else F.avg_pool2d(
                 gray, kernel_size=scale, stride=scale))
             grad_x, grad_y, magnitude = self._sobel_edge_fields(gray_scale)
+            scale_mask = None
+            if spatial_mask is not None:
+                scale_mask = F.interpolate(
+                    spatial_mask,
+                    size=gray_scale.shape[-2:],
+                    mode='bilinear',
+                    align_corners=False,
+                ).clamp(0.0, 1.0)
             direction, isolation = self._edge_direction_and_isolation_loss(
-                grad_x, grad_y, magnitude)
+                grad_x, grad_y, magnitude, spatial_weight=scale_mask)
             direction_terms.append(direction)
             isolation_terms.append(isolation)
             magnitudes.append(magnitude)
+            scale_masks.append(scale_mask)
 
         direction_loss = torch.stack(direction_terms).mean()
         isolation_loss = torch.stack(isolation_terms).mean()
@@ -472,9 +606,33 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
             )
             coarse_normalized = coarse_up / (
                 coarse_up.mean(dim=(2, 3), keepdim=True) + 1e-8)
-            multiscale_terms.append(
-                (fine_normalized - coarse_normalized).abs().mean())
+            difference = (fine_normalized - coarse_normalized).abs()
+            if spatial_mask is None:
+                multiscale_terms.append(difference.mean())
+            else:
+                fine_weight = scale_masks[0]
+                multiscale_terms.append(
+                    (difference * fine_weight).sum()
+                    / (fine_weight.sum() + 1e-8))
         multiscale_loss = torch.stack(multiscale_terms).mean()
+
+        background_loss = fine_magnitude.new_zeros(())
+        if spatial_mask is not None:
+            fine_weight = scale_masks[0]
+            edge_total = fine_magnitude.sum(dim=(1, 2, 3))
+            edge_background = (
+                fine_magnitude * (1.0 - fine_weight)).sum(dim=(1, 2, 3))
+            background_ratio = edge_background / (edge_total + 1e-8)
+            background_max_ratio = float(getattr(
+                self.args, 'edge_background_max_ratio', 0.65))
+            background_loss = torch.clamp(
+                background_ratio - background_max_ratio, min=0.0).mean()
+            self._last_edge_background_ratio = (
+                background_ratio.detach().mean().item())
+            self._last_edge_background_loss = background_loss.detach().item()
+        else:
+            self._last_edge_background_ratio = 0.0
+            self._last_edge_background_loss = 0.0
 
         direction_weight = float(getattr(
             self.args, 'edge_direction_weight', 1.0))
@@ -482,9 +640,12 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
             self.args, 'edge_isolation_weight', 0.5))
         multiscale_weight = float(getattr(
             self.args, 'edge_multiscale_weight', 0.5))
+        background_weight = float(getattr(
+            self.args, 'edge_background_weight', 0.0))
         contour_loss = (direction_weight * direction_loss
                         + isolation_weight * isolation_loss
-                        + multiscale_weight * multiscale_loss)
+                        + multiscale_weight * multiscale_loss
+                        + background_weight * background_loss)
 
         self._last_edge_entropy = 0.0
         self._last_edge_direction = direction_loss.detach().item()
@@ -562,6 +723,11 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
                 _ = self.teacher_model(probe)                # hook 이 _cam_features 채움
                 cam = self._get_cam_heatmap(labels_active)   # [B_active, hf, wf]
                 self.bn_matcher.enabled = True
+
+                # 이 round가 시작됐다는 것은 직전 confidence gate를 통과했다는
+                # 뜻이므로, 현재 CAM은 유효한 foreground 후보로 union에 포함한다.
+                self._accumulate_soft_cam_round(
+                    cam, active_idx, image_size=(H, W))
 
                 cam_up = F.interpolate(cam.unsqueeze(1), size=(H, W),
                                        mode='bilinear', align_corners=False).squeeze(1)
@@ -672,7 +838,9 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
 
         edge_loss = torch.zeros(1, device=self.device)
         if args.lambda_edge > 0:
-            edge_loss = self.compute_edge_concentration_loss(image)
+            soft_cam_mask = self._start_soft_cam_union(image, labels)
+            edge_loss = self.compute_edge_concentration_loss(
+                image, spatial_mask=soft_cam_mask)
 
         l2_loss = latent.pow(2).mean()
 
@@ -745,6 +913,10 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
                     adv_val = 0.0
                 adv_erase_loss = torch.tensor(adv_val, device=self.device)
 
+        # Cascade에서 발견한 round CAM까지 포함한 union은 다음 iteration의
+        # edge mask에 사용한다. 같은 iteration에 되먹임하지 않아 안정적이다.
+        self._finalize_soft_cam_union()
+
         erase_rounds_mean = erase_round_counts.float().mean().item()
         erase_rounds_min = int(erase_round_counts.min().item())
         erase_rounds_max = int(erase_round_counts.max().item())
@@ -778,7 +950,10 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
                     f"Contour: {edge_loss.item():.4f}"
                     f"(dir={getattr(self, '_last_edge_direction', 0):.3f},"
                     f"iso={getattr(self, '_last_edge_isolation', 0):.3f},"
-                    f"ms={getattr(self, '_last_edge_multiscale', 0):.3f}) | "
+                    f"ms={getattr(self, '_last_edge_multiscale', 0):.3f},"
+                    f"softA={getattr(self, '_last_soft_cam_area', 0):.3f},"
+                    f"bgR={getattr(self, '_last_edge_background_ratio', 0):.3f},"
+                    f"bgL={getattr(self, '_last_edge_background_loss', 0):.3f}) | "
                 )
             else:
                 edge_str = (
@@ -841,6 +1016,11 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
             'edge_direction': getattr(self, '_last_edge_direction', 0.0),
             'edge_isolation': getattr(self, '_last_edge_isolation', 0.0),
             'edge_multiscale': getattr(self, '_last_edge_multiscale', 0.0),
+            'soft_cam_area': getattr(self, '_last_soft_cam_area', 0.0),
+            'edge_background_ratio': getattr(
+                self, '_last_edge_background_ratio', 0.0),
+            'edge_background_loss': getattr(
+                self, '_last_edge_background_loss', 0.0),
             'shape': shape_loss.item(),
             'shape_weight': shape_weight,
             'adv_erase': adv_erase_loss.item(),
@@ -874,7 +1054,9 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
                 "shape\tedge\tgrad\tcam_entropy\tadv_erase\t"
                 "erase_rounds_mean\terase_rounds_min\terase_rounds_max\t"
                 "erase_active_start\terase_round_hist\t"
-                "edge_direction\tedge_isolation\tedge_multiscale\n"
+                "edge_direction\tedge_isolation\tedge_multiscale\t"
+                "soft_cam_area\tedge_background_ratio\t"
+                "edge_background_loss\n"
             )
             for m in loss_history:
                 f.write(
@@ -892,7 +1074,10 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
                     f"{m.get('erase_round_hist', '')}\t"
                     f"{m.get('edge_direction', 0.0):.6f}\t"
                     f"{m.get('edge_isolation', 0.0):.6f}\t"
-                    f"{m.get('edge_multiscale', 0.0):.6f}\n"
+                    f"{m.get('edge_multiscale', 0.0):.6f}\t"
+                    f"{m.get('soft_cam_area', 0.0):.6f}\t"
+                    f"{m.get('edge_background_ratio', 0.0):.6f}\t"
+                    f"{m.get('edge_background_loss', 0.0):.6f}\n"
                 )
         print(f"  -> Loss history 저장: {loss_path}")
 
@@ -938,6 +1123,21 @@ def parse_args():
                     help='contour mode: 고립된 점 edge 억제 가중치')
     ap.add_argument('--edge_multiscale_weight', type=float, default=0.5,
                     help='contour mode: 1x/2x/4x edge 일치 가중치')
+    ap.add_argument('--use_soft_cam_edge', action='store_true',
+                    help='clean+erase CAM soft union 내부에서 contour를 계산')
+    ap.add_argument('--soft_cam_threshold', type=float, default=0.35,
+                    help='peak-normalized CAM의 soft foreground threshold')
+    ap.add_argument('--soft_cam_temperature', type=float, default=0.12,
+                    help='soft foreground sigmoid temperature')
+    ap.add_argument('--soft_cam_dilation', type=int, default=15,
+                    help='soft CAM 주변부 확장 kernel (0/1이면 비활성)')
+    ap.add_argument('--soft_cam_ema_decay', type=float, default=0.8,
+                    help='이전 iteration erase-CAM union EMA decay')
+    ap.add_argument('--edge_background_weight', type=float, default=0.0,
+                    help='soft CAM 외부 edge-ratio margin loss 가중치; '
+                         '0이면 metric만 기록')
+    ap.add_argument('--edge_background_max_ratio', type=float, default=0.65,
+                    help='허용할 soft CAM 외부 edge 비율 상한')
     ap.add_argument('--cam_min_entropy', type=float, default=0.0,
                     help='CAM entropy lower bound (0이면 부모의 upper-bound 동작과 동일)')
     ap.add_argument('--cam_entropy_min_stage', type=int, default=0,
@@ -976,8 +1176,19 @@ def parse_args():
         setattr(args, key, val)
     if min(args.edge_direction_weight,
            args.edge_isolation_weight,
-           args.edge_multiscale_weight) < 0:
+           args.edge_multiscale_weight,
+           args.edge_background_weight) < 0:
         raise ValueError('edge contour weights must be non-negative')
+    if not 0 <= args.soft_cam_threshold <= 1:
+        raise ValueError('--soft_cam_threshold must be in [0, 1]')
+    if args.soft_cam_temperature <= 0:
+        raise ValueError('--soft_cam_temperature must be positive')
+    if args.soft_cam_dilation < 0:
+        raise ValueError('--soft_cam_dilation must be non-negative')
+    if not 0 <= args.soft_cam_ema_decay < 1:
+        raise ValueError('--soft_cam_ema_decay must be in [0, 1)')
+    if not 0 <= args.edge_background_max_ratio <= 1:
+        raise ValueError('--edge_background_max_ratio must be in [0, 1]')
     if args.cam_min_entropy < 0:
         raise ValueError('--cam_min_entropy must be non-negative')
     if args.cam_min_entropy > args.cam_target_entropy:
