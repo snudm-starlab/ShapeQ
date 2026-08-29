@@ -90,11 +90,14 @@ def parse_args() -> argparse.Namespace:
 
 
 def get_interp(name: str) -> int:
+    # Pillow >= 9.1은 Image.Resampling enum을 사용한다. 구버전 Pillow와도
+    # 호환되도록 enum이 없을 때만 기존 Image 상수로 fallback한다.
+    resampling = getattr(Image, "Resampling", Image)
     return {
-        "nearest":  Image.NEAREST,
-        "bilinear": Image.BILINEAR,
-        "bicubic":  Image.BICUBIC,
-        "lanczos":  Image.LANCZOS,
+        "nearest":  resampling.NEAREST,
+        "bilinear": resampling.BILINEAR,
+        "bicubic":  resampling.BICUBIC,
+        "lanczos":  resampling.LANCZOS,
     }[name]
 
 

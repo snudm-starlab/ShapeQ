@@ -29,6 +29,7 @@ CAM에는 entropy band 또는 soft-area band를 선택적으로 적용한다.
 """
 import argparse
 import math
+import os
 import sys
 
 import numpy as np
@@ -354,11 +355,13 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
     # ------------------------------------------------------------------
     # Confidence-gated cascade erasing
     # ------------------------------------------------------------------
-    def _adaptive_cascade_erase(self, latent, labels):
+    def _adaptive_cascade_erase(
+            self, latent, labels, initial_active, initial_conf):
         """강한 부위를 '누적' 마스킹하며 매 round erased 이미지의 CE 를 backward.
 
         남은 이미지의 teacher confidence 가 knee(급락)에 도달하거나 K_max 에 도달하면
-        정지 → round 수가 이미지 배치에 따라 적응적으로 결정된다.
+        샘플별로 정지한다. 이미 정지한 샘플은 다음 round의
+        teacher forward/backward에서 제외한다.
 
         각 round:
           1) 현재(부분 erased) 이미지의 CAM 에서 '아직 안 지운' 상위 ratio 를 추가 마스킹
@@ -367,7 +370,8 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
              (p_k < conf_abs) 또는 (p_k < conf_drop * p_{k-1}) 이면 stop
 
         Returns:
-            (adv_sum, rounds): 로깅용 CE 합(round 가중 포함, lambda 미포함), 수행 round 수
+            (adv_sum, round_counts): 로깅용 CE 합(round 가중 포함,
+            lambda 미포함), 샘플별 수행 round 수 [B]
         """
         args = self.args
         B = labels.shape[0]
@@ -377,44 +381,78 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
         conf_abs = float(getattr(args, 'erase_conf_abs', 0.1))
         decay = float(getattr(args, 'erase_round_decay', 1.0))
 
+        active = initial_active.detach().clone().bool()  # [B]
+        # round 1의 confidence p1도 clean confidence p0와 비교해야 한다.
+        # 0으로 시작하면 첫 round에는 conf_abs만 적용되어
+        # knee 감지가 한 round 늦어진다.
+        prev_conf = initial_conf.detach().clone()
+        round_counts = torch.zeros(B, dtype=torch.long, device=labels.device)
         erased_mask = None   # [B,1,H,W], 1=erased(가림)
-        prev_conf = None
+        last_erased_image = None
         adv_sum = 0.0
-        rounds = 0
 
         for k in range(k_max):
-            image2 = self._latent_to_image(latent)  # fresh graph
-            H = image2.shape[-1]
+            active_idx = active.nonzero(as_tuple=True)[0]
+            if active_idx.numel() == 0:
+                break
+
+            # fresh graph. index_select의 gradient는 원본 latent의 해당 샘플로
+            # scatter되므로 active subset만 teacher에 넣어도 된다.
+            image2_all = self._latent_to_image(latent)
+            image2 = image2_all.index_select(0, active_idx)
+            labels_active = labels.index_select(0, active_idx)
+            H, W = image2.shape[-2:]
+
+            if erased_mask is None:
+                erased_mask = torch.zeros(
+                    B, 1, H, W, device=image2.device, dtype=image2.dtype)
+                if getattr(args, 'save_cam_vis', False):
+                    # erase gate를 통과하지 않은 샘플은 clean image/keep=1로
+                    # 남겨 배치 시각화의 shape을 유지한다.
+                    last_erased_image = image2_all.detach().clone()
+
+            active_erased_mask = erased_mask.index_select(0, active_idx)
 
             # ---- 다음에 지울 영역 = 현재 이미지 CAM 의 (안 지운) 상위 ratio ----
             with torch.no_grad():
                 self.bn_matcher.enabled = False
-                if erased_mask is None:
-                    probe = image2.detach()
-                else:
-                    fill = image2.detach().mean(dim=[2, 3], keepdim=True)
-                    probe = image2.detach() * (1 - erased_mask) + fill * erased_mask
+                fill = image2.detach().mean(dim=[2, 3], keepdim=True)
+                probe = (image2.detach() * (1 - active_erased_mask)
+                         + fill * active_erased_mask)
                 _ = self.teacher_model(probe)                # hook 이 _cam_features 채움
-                cam = self._get_cam_heatmap(labels)          # [B, hf, wf]
+                cam = self._get_cam_heatmap(labels_active)   # [B_active, hf, wf]
                 self.bn_matcher.enabled = True
 
-                cam_up = F.interpolate(cam.unsqueeze(1), size=H,
+                cam_up = F.interpolate(cam.unsqueeze(1), size=(H, W),
                                        mode='bilinear', align_corners=False).squeeze(1)
-                if erased_mask is not None:
-                    cam_up = cam_up.masked_fill(
-                        erased_mask.squeeze(1) > 0.5, float('-inf'))
-                n_cells = H * H
+                cam_up = cam_up.masked_fill(
+                    active_erased_mask.squeeze(1) > 0.5, float('-inf'))
+                n_cells = H * W
                 k_cells = min(max(int(n_cells * ratio), 1), n_cells - 1)
-                thr = cam_up.view(B, -1).kthvalue(n_cells - k_cells, dim=1).values
-                if not torch.isfinite(thr).all():
-                    break   # 남은 영역 부족 → 정지
-                new_erase = (cam_up >= thr.view(B, 1, 1)).float().unsqueeze(1)
-                erased_mask = (new_erase if erased_mask is None
-                               else torch.clamp(erased_mask + new_erase, 0, 1))
+                thr = cam_up.flatten(1).kthvalue(
+                    n_cells - k_cells, dim=1).values
+
+                # tie 등으로 남은 유한 CAM 영역이 없는 샘플만 종료.
+                # 한 샘플의 문제로 배치 전체를 break하지 않는다.
+                finite = torch.isfinite(thr)
+                if not finite.all():
+                    active[active_idx[~finite]] = False
+                    active_idx = active_idx[finite]
+                    image2 = image2[finite]
+                    labels_active = labels_active[finite]
+                    active_erased_mask = active_erased_mask[finite]
+                    cam_up = cam_up[finite]
+                    thr = thr[finite]
+                    if active_idx.numel() == 0:
+                        break
+
+                new_erase = (cam_up >= thr.view(-1, 1, 1)).float().unsqueeze(1)
+                updated_mask = torch.clamp(active_erased_mask + new_erase, 0, 1)
+                erased_mask[active_idx] = updated_mask
 
             # ---- erased 이미지 (grad 는 안 지운 픽셀로만) → CE → backward ----
             fill = image2.detach().mean(dim=[2, 3], keepdim=True)
-            erased_image = image2 * (1 - erased_mask) + fill * erased_mask
+            erased_image = image2 * (1 - updated_mask) + fill * updated_mask
             erased_aug = self._random_jitter(
                 erased_image, padding=args.jitter_padding,
                 generator=self._erase_jitter_gen)
@@ -422,27 +460,33 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
             out_er = self.teacher_model(erased_aug)
             self.bn_matcher.enabled = True
 
-            ce_k = self.criterion(out_er, labels)
+            # 나중 round에 남은 몇 샘플의 gradient가 커지지 않도록
+            # active 수가 아닌 원래 batch 크기로 정규화한다.
+            ce_per_sample = F.cross_entropy(
+                out_er, labels_active, reduction='none')
+            ce_k = ce_per_sample.sum() / B
             w_k = decay ** k
             (args.lambda_adv_erase * w_k * ce_k).backward()
             adv_sum += (w_k * ce_k).item()
-            rounds += 1
+            round_counts[active_idx] += 1
 
             if getattr(args, 'save_cam_vis', False):
-                self._last_erased_image = erased_image.detach()
-                self._last_erase_mask = (1 - erased_mask).detach()  # 1=유지 convention
+                last_erased_image[active_idx] = erased_image.detach()
 
-            # ---- 정지 판정: 남은 confidence knee ----
+            # ---- 샘플별 정지 판정: 남은 confidence knee ----
             with torch.no_grad():
                 conf_k = F.softmax(out_er, dim=1).gather(
-                    1, labels.unsqueeze(1)).squeeze(1).mean().item()
-            if conf_k < conf_abs:
-                break
-            if prev_conf is not None and conf_k < conf_drop * prev_conf:
-                break
-            prev_conf = conf_k
+                    1, labels_active.unsqueeze(1)).squeeze(1)
+                keep = conf_k >= conf_abs
+                keep &= conf_k >= conf_drop * prev_conf[active_idx]
+                active[active_idx] = keep
+                prev_conf[active_idx] = conf_k
 
-        return adv_sum, rounds
+        if getattr(args, 'save_cam_vis', False) and erased_mask is not None:
+            self._last_erased_image = last_erased_image
+            self._last_erase_mask = (1 - erased_mask).detach()  # 1=유지 convention
+
+        return adv_sum, round_counts
 
     # ------------------------------------------------------------------
     # stage_update: 부모와 동일하되 backward pass 3(erase)만 cascade 로 교체
@@ -533,16 +577,41 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
         # ── Backward pass 3: [교체] confidence-gated cascade erasing ──
         # timing 게이트: (1) stage 게이트 (2) N iter 마다 (3) clean confidence 임계
         adv_erase_loss = torch.zeros(1, device=self.device)
-        erase_rounds = 0
+        erase_round_counts = torch.zeros(
+            labels.shape[0], dtype=torch.long, device=labels.device)
+        erase_active_start = 0
         if args.use_cam_erasing and args.lambda_adv_erase > 0:
-            clean_conf = F.softmax(output, dim=1).gather(
-                1, labels.unsqueeze(1)).squeeze(1).mean().item()
-            gate = (stage_idx >= int(getattr(args, 'erase_min_stage', 0))
-                    and iteration % max(1, int(getattr(args, 'erase_every', 1))) == 0
-                    and clean_conf >= float(getattr(args, 'erase_start_conf', 0.0)))
-            if gate:
-                adv_val, erase_rounds = self._adaptive_cascade_erase(latent, labels)
+            # erase를 실행하지 않은 iteration에 이전 시각화가
+            # 재사용되지 않도록 매번 초기화한다.
+            self._last_erased_image = None
+            self._last_erase_mask = None
+            schedule_gate = (
+                stage_idx >= int(getattr(args, 'erase_min_stage', 0))
+                and iteration % max(
+                    1, int(getattr(args, 'erase_every', 1))) == 0
+            )
+            if schedule_gate:
+                # confidence를 배치 평균으로 축약하지 않는다. 각 샘플이
+                # start_conf를 넘었을 때만 자신의 erase cascade를 시작한다.
+                clean_conf = F.softmax(output, dim=1).gather(
+                    1, labels.unsqueeze(1)).squeeze(1).detach()
+                initial_active = clean_conf >= float(
+                    getattr(args, 'erase_start_conf', 0.0))
+                erase_active_start = int(initial_active.sum().item())
+                if initial_active.any().item():
+                    adv_val, erase_round_counts = self._adaptive_cascade_erase(
+                        latent, labels, initial_active, clean_conf)
+                else:
+                    adv_val = 0.0
                 adv_erase_loss = torch.tensor(adv_val, device=self.device)
+
+        erase_rounds_mean = erase_round_counts.float().mean().item()
+        erase_rounds_min = int(erase_round_counts.min().item())
+        erase_rounds_max = int(erase_round_counts.max().item())
+        erase_round_hist = torch.bincount(
+            erase_round_counts,
+            minlength=int(getattr(args, 'erase_k_max', 3)) + 1,
+        ).detach().cpu().tolist()
 
         total_loss = (main_loss.detach()
                       + shape_weight * shape_loss.detach()
@@ -566,7 +635,15 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
             d_acc = np.mean(np.argmax(output.data.cpu().numpy(), axis=1) == gt)
             adv_erase_str = ""
             if args.use_cam_erasing and args.lambda_adv_erase > 0:
-                adv_erase_str = f"AdvErasex{erase_rounds}: {adv_erase_loss.item():.4f} | "
+                hist_str = ','.join(
+                    f'{round_idx}:{count}'
+                    for round_idx, count in enumerate(erase_round_hist)
+                )
+                adv_erase_str = (
+                    f"AdvErase(mean={erase_rounds_mean:.2f},"
+                    f"range={erase_rounds_min}-{erase_rounds_max},"
+                    f"hist={hist_str}): {adv_erase_loss.item():.4f} | "
+                )
             shape_str = ""
             if args.use_shape_shuffle and args.lambda_shape > 0:
                 shape_str = (f"Shape(w={shape_weight:.4f}): "
@@ -620,8 +697,45 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
             'cam_area_min': getattr(self, '_last_cam_area_min', 0.0),
             'cam_area_max': getattr(self, '_last_cam_area_max', 0.0),
             'cam_area_weight': getattr(self, '_last_cam_area_weight', 0.0),
-            'erase_rounds': erase_rounds,
+            # erase_rounds는 기존 consumer와의 호환을 위해 평균값으로 유지하고,
+            # 분포를 복원할 수 있도록 추가 필드를 제공한다.
+            'erase_rounds': erase_rounds_mean,
+            'erase_rounds_mean': erase_rounds_mean,
+            'erase_rounds_min': erase_rounds_min,
+            'erase_rounds_max': erase_rounds_max,
+            'erase_active_start': erase_active_start,
+            'erase_round_hist': ','.join(map(str, erase_round_hist)),
         }
+
+    def _save_loss_history(self, loss_history, batch_idx=0):
+        """Adaptive erase 샘플별 round 분포를 포함한 TSV를 저장한다."""
+        loss_path = os.path.join(
+            self.args.output_dir,
+            f'loss_history_batch{batch_idx:04d}.txt',
+        )
+        with open(loss_path, 'w') as f:
+            f.write(
+                "stage\tresolution\titeration\ttotal\tonehot\tbn\ttv\tcam\t"
+                "shape\tedge\tgrad\tcam_entropy\tadv_erase\t"
+                "erase_rounds_mean\terase_rounds_min\terase_rounds_max\t"
+                "erase_active_start\terase_round_hist\n"
+            )
+            for m in loss_history:
+                f.write(
+                    f"{m['stage']}\t{m['resolution']}\t{m['iteration']}\t"
+                    f"{m['total']:.6f}\t{m['onehot']:.6f}\t"
+                    f"{m['bn']:.6f}\t{m.get('tv', 0.0):.6f}\t"
+                    f"{m.get('cam', 0.0):.6f}\t{m.get('shape', 0.0):.6f}\t"
+                    f"{m.get('edge', 0.0):.6f}\t{m['grad']:.6f}\t"
+                    f"{m.get('cam_entropy', 0.0):.6f}\t"
+                    f"{m.get('adv_erase', 0.0):.6f}\t"
+                    f"{m.get('erase_rounds_mean', 0.0):.6f}\t"
+                    f"{m.get('erase_rounds_min', 0)}\t"
+                    f"{m.get('erase_rounds_max', 0)}\t"
+                    f"{m.get('erase_active_start', 0)}\t"
+                    f"{m.get('erase_round_hist', '')}\n"
+                )
+        print(f"  -> Loss history 저장: {loss_path}")
 
 
 # ==============================================================================

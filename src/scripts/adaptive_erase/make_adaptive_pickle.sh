@@ -7,7 +7,13 @@
 # 파일명 속 class####는 보존되므로 target_class=-1로 생성한 random label도
 # 그대로 pickle label에 기록된다.
 #
-# Usage:
+# 기본 Usage (인자 없이 실행):
+#   bash scripts/adaptive_erase/make_adaptive_pickle.sh
+#
+# 기본 동작은 src/outputs/adaptive_erase 아래에서 동일한 실험명의
+# seed 0,2,4,6,8,10,12,14 결과를 찾아 5120장으로 변환한다.
+#
+# 경로를 직접 지정하는 Usage:
 #   PICKLE_OUT=/path/to/pickle \
 #   PICKLE_PREFIX=adaptive5120 \
 #   EXPECTED_TOTAL=5120 \
@@ -17,6 +23,8 @@
 #     ...
 #
 # Optional env:
+#   RUN_ROOT=...            자동 탐색할 generation output root
+#   IMAGES_PER_RUN=640      자동 탐색 시 seed별 예상 이미지 수
 #   DATASET=imagenet       cifar10 | cifar100 | imagenet (default: imagenet)
 #   IMG_SIZE=224           0이면 source 해상도 유지
 #   SHARDS=4               main_direct.py와 함께 쓸 때 기본 4 유지
@@ -31,9 +39,11 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SRC_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
-CONVERTER="${SRC_DIR}/make_synq_pickle.py"
+CONVERTER="${SRC_DIR}/src/make_synq_pickle.py"
 
-PICKLE_OUT="${PICKLE_OUT:?PICKLE_OUT=/path/to/output 을 지정하세요}"
+RUN_ROOT="${RUN_ROOT:-${SRC_DIR}/src/outputs/adaptive_erase}"
+IMAGES_PER_RUN="${IMAGES_PER_RUN:-640}"
+PICKLE_OUT="${PICKLE_OUT:-${RUN_ROOT}/adaptive5120_pickle}"
 PICKLE_PREFIX="${PICKLE_PREFIX:-adaptive5120}"
 DATASET="${DATASET:-imagenet}"
 IMG_SIZE="${IMG_SIZE:-224}"
@@ -43,11 +53,12 @@ EXPECTED_TOTAL="${EXPECTED_TOTAL:-5120}"
 CHECK_DUPLICATES="${CHECK_DUPLICATES:-1}"
 FAIL_ON_DUPLICATES="${FAIL_ON_DUPLICATES:-1}"
 OVERWRITE="${OVERWRITE:-0}"
-PYTHON_BIN="${PYTHON_BIN:-python}"
-
-if [[ $# -lt 1 ]]; then
-    echo "Usage: PICKLE_OUT=/path PICKLE_PREFIX=name $0 /run1/final [/run2/final ...]" >&2
-    exit 2
+if [[ -n "${PYTHON_BIN:-}" ]]; then
+    PYTHON_BIN="${PYTHON_BIN}"
+elif command -v python >/dev/null 2>&1; then
+    PYTHON_BIN="python"
+else
+    PYTHON_BIN="python3"
 fi
 
 if [[ ! -f "${CONVERTER}" ]]; then
@@ -65,6 +76,87 @@ fi
 if [[ ! "${EXPECTED_TOTAL}" =~ ^[0-9]+$ ]]; then
     echo "[ERROR] EXPECTED_TOTAL은 0 이상의 정수여야 합니다: ${EXPECTED_TOTAL}" >&2
     exit 1
+fi
+if [[ ! "${IMAGES_PER_RUN}" =~ ^[1-9][0-9]*$ ]]; then
+    echo "[ERROR] IMAGES_PER_RUN은 양의 정수여야 합니다: ${IMAGES_PER_RUN}" >&2
+    exit 1
+fi
+
+# 인자를 주지 않으면 default generator output 이름에서 하나의 완전한
+# even-seed 실험 세트를 자동으로 찾는다. seed0 run 이름의 앞/뒤 문자열을
+# 보존해 서로 다른 하이퍼파라미터 실험이 섞이지 않도록 한다.
+if [[ $# -eq 0 ]]; then
+    if [[ ! -d "${RUN_ROOT}" ]]; then
+        echo "[ERROR] RUN_ROOT가 없습니다: ${RUN_ROOT}" >&2
+        exit 1
+    fi
+    RUN_ROOT="$(cd "${RUN_ROOT}" && pwd)"
+    AUTO_SEEDS=(0 2 4 6 8 10 12 14)
+    complete_groups=0
+    selected_dirs=()
+
+    while IFS= read -r -d '' seed0_final; do
+        seed0_run="$(dirname "${seed0_final}")"
+        run_parent="$(dirname "${seed0_run}")"
+        run_name="$(basename "${seed0_run}")"
+        if [[ "${run_name}" == *_seed0 ]]; then
+            name_prefix="${run_name%_seed0}"
+            name_suffix=""
+        elif [[ "${run_name}" == *_seed0_* ]]; then
+            name_prefix="${run_name%%_seed0_*}"
+            name_suffix="${run_name#*_seed0_}"
+        else
+            continue
+        fi
+
+        candidate_dirs=()
+        group_complete=1
+        for seed in "${AUTO_SEEDS[@]}"; do
+            if [[ -n "${name_suffix}" ]]; then
+                candidate="${run_parent}/${name_prefix}_seed${seed}_${name_suffix}/final"
+            else
+                candidate="${run_parent}/${name_prefix}_seed${seed}/final"
+            fi
+            if [[ ! -d "${candidate}" ]]; then
+                group_complete=0
+                break
+            fi
+            candidate_count="$(find "${candidate}" -maxdepth 1 -type f \
+                -name 'synthetic_class*_img*.png' | wc -l | tr -d ' ')"
+            if [[ "${candidate_count}" -ne "${IMAGES_PER_RUN}" ]]; then
+                group_complete=0
+                break
+            fi
+            candidate_dirs+=("${candidate}")
+        done
+
+        if [[ "${group_complete}" -eq 1 ]]; then
+            complete_groups=$((complete_groups + 1))
+            if [[ -n "${name_suffix}" ]]; then
+                group_display="${run_parent}/${name_prefix}_seed{0,2,...,14}_${name_suffix}"
+            else
+                group_display="${run_parent}/${name_prefix}_seed{0,2,...,14}"
+            fi
+            echo "[Auto] complete seed group ${complete_groups}: ${group_display}"
+            if [[ "${complete_groups}" -eq 1 ]]; then
+                selected_dirs=("${candidate_dirs[@]}")
+            fi
+        fi
+    done < <(find "${RUN_ROOT}" -type d \
+        \( -path '*_seed0/final' -o -path '*_seed0_*/final' \) -print0)
+
+    if [[ "${complete_groups}" -eq 0 ]]; then
+        echo "[ERROR] seed 0,2,...,14가 각각 ${IMAGES_PER_RUN}장인 완전한 실험 세트를 찾지 못했습니다." >&2
+        echo "        탐색 위치: ${RUN_ROOT}" >&2
+        echo "        다른 위치라면 RUN_ROOT=/path/to/adaptive_erase 를 지정하세요." >&2
+        exit 1
+    fi
+    if [[ "${complete_groups}" -gt 1 ]]; then
+        echo "[ERROR] 완전한 실험 세트가 ${complete_groups}개 발견되었습니다." >&2
+        echo "        잘못된 세트를 선택하지 않도록 인자로 final 디렉터리 8개를 직접 지정하세요." >&2
+        exit 1
+    fi
+    set -- "${selected_dirs[@]}"
 fi
 
 mkdir -p "${PICKLE_OUT}"

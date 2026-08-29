@@ -7,7 +7,7 @@
 # 같은 --seed 로 두 스크립트를 돌리면 단일 vs adaptive A/B 가 된다.
 #
 # 목적: QAT까지 가기 전에, cascade가 실제로 동작하는지 눈으로 확인.
-#   - 로그의 'AdvErasexK' 에서 K(=round 수)가 이미지 배치마다 적응적으로 변하는지
+#   - 로그의 AdvErase histogram에서 샘플별 round 수가 달라지는지
 #   - stageX_.../cam/ 의 erase 전(camoverlay) vs 후(erased_camoverlay) CAM 비교
 #
 # ImageNet recipe(multi-stage 84,140,224) 기반, 단일 클래스 소량 생성.
@@ -21,24 +21,24 @@ done
 [ -f "${SRC_DIR}/shapeq_adaptive_erase.py" ] || SRC_DIR="$(pwd)"
 cd "${SRC_DIR}"
 
-MODEL="${MODEL:-resnet50}"
+MODEL="${MODEL:-resnet18}"
 DATASET="${DATASET:-imagenet}"
 # TARGET_CLASS="${TARGET_CLASS:-281}"   # tabby cat (눈 뚜렷 → cascade 관찰 용이)
-TARGET_CLASS="${TARGET_CLASS:-7}"
-BATCH="${BATCH:-64}"
-TOTAL="${TOTAL:-64}"
-SEED="${SEED:-2}"
+TARGET_CLASS="${TARGET_CLASS:--1}"
+BATCH="${BATCH:-320}"
+TOTAL="${TOTAL:-640}"
+SEED="${SEED:-0}"
 GPU="${GPU:-0}"
 
 # multi-stage recipe (config_imagenet.env 기준)
 STAGES_RES="${STAGES_RES:-84,140,224}"
 STAGES_ITERS="${STAGES_ITERS:-2500,2500,3500}"   # 시각화용으로 약간 축소 (원본 2500/2500/3500)
 LR="${LR:-0.02}"
-BN_PATIENCE="${BN_PATIENCE:-300}"   # 0 disables BN-loss early stopping
+BN_PATIENCE="${BN_PATIENCE:-0}"   # 0 disables BN-loss early stopping
 
 # base loss (working recipe)
 L_ONEHOT="${L_ONEHOT:-0.3}"; L_BN="${L_BN:-1.0}"; L_TV="${L_TV:-0.3}"
-L_L2="${L_L2:-0.5}"; L_EDGE="${L_EDGE:-0.3}"; L_SHAPE="${L_SHAPE:-0.6}"
+L_L2="${L_L2:-0.5}"; L_EDGE="${L_EDGE:-0.3}"; L_SHAPE="${L_SHAPE:-0}"
 L_CAM="${L_CAM:-0.0}"   # entropy loss; fixed-area 실험에서는 off
 E_CAM_MIN="${E_CAM_MIN:-2.5}"; E_CAM="${E_CAM:-3.0}"; E_EDGE="${E_EDGE:-8.7}"
 CAM_ENTROPY_MIN_STAGE="${CAM_ENTROPY_MIN_STAGE:-1}"
@@ -49,19 +49,19 @@ CAM_AREA_MIN="${CAM_AREA_MIN:-0.30}"
 CAM_AREA_MAX="${CAM_AREA_MAX:-0.40}"
 CAM_AREA_THRESHOLD="${CAM_AREA_THRESHOLD:-0.5}"
 CAM_AREA_TEMPERATURE="${CAM_AREA_TEMPERATURE:-0.1}"
-CAM_AREA_MIN_STAGE="${CAM_AREA_MIN_STAGE:-1}"
-CAM_AREA_WARMUP_ITERS="${CAM_AREA_WARMUP_ITERS:-300}"
-CAM_AREA_RAMP_ITERS="${CAM_AREA_RAMP_ITERS:-500}"
+CAM_AREA_MIN_STAGE="${CAM_AREA_MIN_STAGE:-0}"
+CAM_AREA_WARMUP_ITERS="${CAM_AREA_WARMUP_ITERS:-500}"
+CAM_AREA_RAMP_ITERS="${CAM_AREA_RAMP_ITERS:-1000}"
 USE_CAM_ANCHOR_GRID="${USE_CAM_ANCHOR_GRID:-1}"
 # local shape 레버 (이전엔 인자 자체가 없어 엔진 기본값 0.5/4 가 숨어있었음)
 L_CAM_COMPACT="${L_CAM_COMPACT:-0.1}"   # 과도한 CAM collapse를 피하도록 완화
-PATCH="${PATCH:-32}"                     # patch-shuffle 크기. 4=너무 잘아 전역만 압박, 8~16=part-level
+PATCH="${PATCH:-16}"                     # patch-shuffle 크기. 4=너무 잘아 전역만 압박, 8~16=part-level
 SHAPE_MIN_STAGE="${SHAPE_MIN_STAGE:-2}"
 SHAPE_WARMUP_ITERS="${SHAPE_WARMUP_ITERS:-500}"
 SHAPE_RAMP_ITERS="${SHAPE_RAMP_ITERS:-1000}"
 
 # ---- Adaptive multi-erase 파라미터 ----
-L_ERASE="${L_ERASE:-0.03}"          # lambda_adv_erase
+L_ERASE="${L_ERASE:-0}"          # lambda_adv_erase
 ERASE_RATIO="${ERASE_RATIO:-0.2}"   # round당 추가 마스킹 비율 (3 round ≈ 0.6)
 ERASE_K_MAX="${ERASE_K_MAX:-3}"
 ERASE_CONF_DROP="${ERASE_CONF_DROP:-0.6}"
@@ -70,7 +70,7 @@ ERASE_START_CONF="${ERASE_START_CONF:-0.3}"   # 객체 형성 전 조기 erase �
 ERASE_MIN_STAGE="${ERASE_MIN_STAGE:-1}"       # stage0(coarse 84) 배제
 ERASE_EVERY="${ERASE_EVERY:-1}"               # 시각화용 매 iter (비용 크면 ↑)
 
-OUT="${OUT:-./outputs/adaptive_erase/${MODEL}_cls${TARGET_CLASS}_seed${SEED}_LR${LR}_patch${PATCH}_ER${ERASE_RATIO}_CAM_COMPACT${L_CAM_COMPACT}}"
+OUT="${OUT:-./outputs/adaptive_erase/${MODEL}_cls${TARGET_CLASS}_seed${SEED}}"
 
 echo "=============================================================="
 echo "  Adaptive multi-erase 생성 실험"
@@ -132,6 +132,6 @@ CUDA_VISIBLE_DEVICES="${GPU}" python -u shapeq_adaptive_erase.py \
 
 echo ""
 echo "완료. 확인:"
-echo "  - 로그의 'AdvErasexK' 에서 K(round 수)가 iter/배치마다 변하는지"
+echo "  - 로그의 'AdvErase(...,hist=0:n0,1:n1,...)'로 샘플별 round 분포 확인"
 echo "  - ${OUT}/stageX_.../cam/ (camoverlay=erase전, erased_camoverlay=erase후, mask)"
-echo "  - loss_history_batch0000.txt 의 마지막 컬럼(erase_rounds는 stage_update 반환에 포함)"
+echo "  - loss_history_batch0000.txt 의 erase_rounds_* / erase_round_hist 컬럼"
