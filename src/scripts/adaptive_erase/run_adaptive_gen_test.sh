@@ -31,8 +31,8 @@ SEED="${SEED:-0}"
 GPU="${GPU:-0}"
 
 # multi-stage recipe (config_imagenet.env 기준)
-STAGES_RES="${STAGES_RES:-84,140,224}"
-STAGES_ITERS="${STAGES_ITERS:-2500,2500,3500}"   # 시각화용으로 약간 축소 (원본 2500/2500/3500)
+STAGES_RES="${STAGES_RES:-56,112,224}"
+STAGES_ITERS="${STAGES_ITERS:-1500,2000,2500}"   # 시각화용으로 약간 축소 (원본 2500/2500/3500)
 LR="${LR:-0.02}"
 BN_PATIENCE="${BN_PATIENCE:-0}"   # 0 disables BN-loss early stopping
 

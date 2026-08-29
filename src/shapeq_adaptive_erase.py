@@ -353,6 +353,146 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
         return area_weight * area_loss.mean()
 
     # ------------------------------------------------------------------
+    # Multi-scale contour continuity
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _sobel_edge_fields(gray):
+        """Return Sobel x/y gradients and magnitude for BCHW grayscale."""
+        kernel_x = gray.new_tensor([
+            [-1.0, 0.0, 1.0],
+            [-2.0, 0.0, 2.0],
+            [-1.0, 0.0, 1.0],
+        ]).view(1, 1, 3, 3) / 8.0
+        kernel_y = kernel_x.transpose(-1, -2)
+        padded = F.pad(gray, (1, 1, 1, 1), mode='reflect')
+        grad_x = F.conv2d(padded, kernel_x)
+        grad_y = F.conv2d(padded, kernel_y)
+        # Keep exactly flat regions at zero while retaining a finite derivative.
+        magnitude = (
+            torch.sqrt(grad_x.pow(2) + grad_y.pow(2) + 1e-8) - 1e-4
+        ).clamp_min(0.0)
+        return grad_x, grad_y, magnitude
+
+    @staticmethod
+    def _edge_direction_and_isolation_loss(grad_x, grad_y, magnitude):
+        """Penalize broken orientation and edge pixels without edge neighbors."""
+        eps = 1e-8
+        grad_norm = torch.sqrt(grad_x.pow(2) + grad_y.pow(2) + eps)
+        unit_x = grad_x / grad_norm
+        unit_y = grad_y / grad_norm
+
+        direction_sum = magnitude.new_zeros(())
+        direction_weight = magnitude.new_zeros(())
+        # Edge orientation is unsigned, so squared dot treats opposite gradient
+        # directions on the same contour as aligned.
+        for current, neighbor in (
+                ((slice(None), slice(None), slice(None), slice(None, -1)),
+                 (slice(None), slice(None), slice(None), slice(1, None))),
+                ((slice(None), slice(None), slice(None, -1), slice(None)),
+                 (slice(None), slice(None), slice(1, None), slice(None)))):
+            dot = (unit_x[current] * unit_x[neighbor]
+                   + unit_y[current] * unit_y[neighbor])
+            pair_weight = magnitude[current] * magnitude[neighbor]
+            direction_sum = direction_sum + (
+                pair_weight * (1.0 - dot.pow(2))).sum()
+            direction_weight = direction_weight + pair_weight.sum()
+        direction_loss = direction_sum / (direction_weight + eps)
+
+        # Compare each edge pixel with the strongest of its eight neighbors,
+        # excluding itself. An isolated dot has neighbor_max ~= 0, whereas a
+        # continuous contour has a similarly strong neighbor along its tangent.
+        _, _, height, width = magnitude.shape
+        padded_mag = F.pad(magnitude, (1, 1, 1, 1), mode='constant', value=0)
+        neighbors = []
+        for offset_y in range(3):
+            for offset_x in range(3):
+                if offset_y == 1 and offset_x == 1:
+                    continue
+                neighbors.append(
+                    padded_mag[:, :, offset_y:offset_y + height,
+                               offset_x:offset_x + width])
+        neighbor_max = torch.stack(neighbors, dim=0).amax(dim=0)
+        isolated_fraction = torch.clamp(
+            (magnitude - neighbor_max) / (magnitude + eps), min=0.0)
+        isolation_loss = (
+            magnitude * isolated_fraction).sum() / (magnitude.sum() + eps)
+        return direction_loss, isolation_loss
+
+    def compute_edge_concentration_loss(self, image):
+        """Select legacy entropy or multi-scale contour continuity loss.
+
+        The original entropy implementation remains untouched in the parent
+        class. Set ``--edge_loss_mode entropy`` (or ``EDGE_MODE=entropy`` in
+        the runner) to return to that exact behavior.
+        """
+        mode = getattr(self.args, 'edge_loss_mode', 'entropy')
+        if mode == 'entropy':
+            self._last_edge_direction = 0.0
+            self._last_edge_isolation = 0.0
+            self._last_edge_multiscale = 0.0
+            return super().compute_edge_concentration_loss(image)
+
+        # Work in display-pixel space so ImageNet channel normalization does
+        # not change the relative edge strength of RGB channels.
+        if not self.args.no_input_normalize:
+            pixel = image * self.norm_std + self.norm_mean
+        else:
+            pixel = image
+        luminance = pixel.new_tensor([0.299, 0.587, 0.114]).view(1, 3, 1, 1)
+        gray = (pixel * luminance).sum(dim=1, keepdim=True)
+
+        direction_terms = []
+        isolation_terms = []
+        magnitudes = []
+        for scale in (1, 2, 4):
+            gray_scale = (gray if scale == 1 else F.avg_pool2d(
+                gray, kernel_size=scale, stride=scale))
+            grad_x, grad_y, magnitude = self._sobel_edge_fields(gray_scale)
+            direction, isolation = self._edge_direction_and_isolation_loss(
+                grad_x, grad_y, magnitude)
+            direction_terms.append(direction)
+            isolation_terms.append(isolation)
+            magnitudes.append(magnitude)
+
+        direction_loss = torch.stack(direction_terms).mean()
+        isolation_loss = torch.stack(isolation_terms).mean()
+
+        # Fine-only texture disappears after downsampling. Compare normalized
+        # edge maps so the term measures spatial structure rather than contrast.
+        fine_magnitude = magnitudes[0]
+        fine_normalized = fine_magnitude / (
+            fine_magnitude.mean(dim=(2, 3), keepdim=True) + 1e-8)
+        multiscale_terms = []
+        for coarse_magnitude in magnitudes[1:]:
+            coarse_up = F.interpolate(
+                coarse_magnitude,
+                size=fine_magnitude.shape[-2:],
+                mode='bilinear',
+                align_corners=False,
+            )
+            coarse_normalized = coarse_up / (
+                coarse_up.mean(dim=(2, 3), keepdim=True) + 1e-8)
+            multiscale_terms.append(
+                (fine_normalized - coarse_normalized).abs().mean())
+        multiscale_loss = torch.stack(multiscale_terms).mean()
+
+        direction_weight = float(getattr(
+            self.args, 'edge_direction_weight', 1.0))
+        isolation_weight = float(getattr(
+            self.args, 'edge_isolation_weight', 0.5))
+        multiscale_weight = float(getattr(
+            self.args, 'edge_multiscale_weight', 0.5))
+        contour_loss = (direction_weight * direction_loss
+                        + isolation_weight * isolation_loss
+                        + multiscale_weight * multiscale_loss)
+
+        self._last_edge_entropy = 0.0
+        self._last_edge_direction = direction_loss.detach().item()
+        self._last_edge_isolation = isolation_loss.detach().item()
+        self._last_edge_multiscale = multiscale_loss.detach().item()
+        return contour_loss
+
+    # ------------------------------------------------------------------
     # Confidence-gated cascade erasing
     # ------------------------------------------------------------------
     def _adaptive_cascade_erase(
@@ -633,6 +773,18 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
         if iteration % args.log_interval == 0:
             gt = labels.data.cpu().numpy()
             d_acc = np.mean(np.argmax(output.data.cpu().numpy(), axis=1) == gt)
+            if getattr(args, 'edge_loss_mode', 'entropy') == 'contour':
+                edge_str = (
+                    f"Contour: {edge_loss.item():.4f}"
+                    f"(dir={getattr(self, '_last_edge_direction', 0):.3f},"
+                    f"iso={getattr(self, '_last_edge_isolation', 0):.3f},"
+                    f"ms={getattr(self, '_last_edge_multiscale', 0):.3f}) | "
+                )
+            else:
+                edge_str = (
+                    f"Edge: {edge_loss.item():.4f}"
+                    f"(H={getattr(self, '_last_edge_entropy', 0):.2f}) | "
+                )
             adv_erase_str = ""
             if args.use_cam_erasing and args.lambda_adv_erase > 0:
                 hist_str = ','.join(
@@ -666,7 +818,7 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
                   f"Anchor(w={getattr(self, '_last_cam_anchor_weight', 0):.2f},"
                   f"d={getattr(self, '_last_cam_anchor_distance', 0):.3f},"
                   f"max={getattr(self, '_last_cam_anchor_distance_max', 0):.3f}) | "
-                  f"Edge: {edge_loss.item():.4f}(H={getattr(self, '_last_edge_entropy', 0):.2f}) | "
+                  f"{edge_str}"
                   f"{shape_str}"
                   f"{adv_erase_str}"
                   f"L2: {l2_loss.item():.4f} | "
@@ -686,6 +838,9 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
             'cam_anchor_distance_max': getattr(
                 self, '_last_cam_anchor_distance_max', 0.0),
             'edge': edge_loss.item(),
+            'edge_direction': getattr(self, '_last_edge_direction', 0.0),
+            'edge_isolation': getattr(self, '_last_edge_isolation', 0.0),
+            'edge_multiscale': getattr(self, '_last_edge_multiscale', 0.0),
             'shape': shape_loss.item(),
             'shape_weight': shape_weight,
             'adv_erase': adv_erase_loss.item(),
@@ -718,7 +873,8 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
                 "stage\tresolution\titeration\ttotal\tonehot\tbn\ttv\tcam\t"
                 "shape\tedge\tgrad\tcam_entropy\tadv_erase\t"
                 "erase_rounds_mean\terase_rounds_min\terase_rounds_max\t"
-                "erase_active_start\terase_round_hist\n"
+                "erase_active_start\terase_round_hist\t"
+                "edge_direction\tedge_isolation\tedge_multiscale\n"
             )
             for m in loss_history:
                 f.write(
@@ -733,7 +889,10 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
                     f"{m.get('erase_rounds_min', 0)}\t"
                     f"{m.get('erase_rounds_max', 0)}\t"
                     f"{m.get('erase_active_start', 0)}\t"
-                    f"{m.get('erase_round_hist', '')}\n"
+                    f"{m.get('erase_round_hist', '')}\t"
+                    f"{m.get('edge_direction', 0.0):.6f}\t"
+                    f"{m.get('edge_isolation', 0.0):.6f}\t"
+                    f"{m.get('edge_multiscale', 0.0):.6f}\n"
                 )
         print(f"  -> Loss history 저장: {loss_path}")
 
@@ -769,6 +928,16 @@ def parse_args():
                     help='각 적용 stage 시작 후 shape-shuffle를 끄는 iteration 수')
     ap.add_argument('--shape_ramp_iters', type=int, default=0,
                     help='warm-up 후 lambda_shape가 목표값까지 선형 증가하는 iteration 수')
+    ap.add_argument('--edge_loss_mode', choices=['entropy', 'contour'],
+                    default='contour',
+                    help='entropy=기존 edge concentration, '
+                         'contour=multi-scale contour continuity')
+    ap.add_argument('--edge_direction_weight', type=float, default=1.0,
+                    help='contour mode: 인접 edge 방향 일관성 가중치')
+    ap.add_argument('--edge_isolation_weight', type=float, default=0.5,
+                    help='contour mode: 고립된 점 edge 억제 가중치')
+    ap.add_argument('--edge_multiscale_weight', type=float, default=0.5,
+                    help='contour mode: 1x/2x/4x edge 일치 가중치')
     ap.add_argument('--cam_min_entropy', type=float, default=0.0,
                     help='CAM entropy lower bound (0이면 부모의 upper-bound 동작과 동일)')
     ap.add_argument('--cam_entropy_min_stage', type=int, default=0,
@@ -805,6 +974,10 @@ def parse_args():
     args = base_parse_args()
     for key, val in vars(adaptive_ns).items():
         setattr(args, key, val)
+    if min(args.edge_direction_weight,
+           args.edge_isolation_weight,
+           args.edge_multiscale_weight) < 0:
+        raise ValueError('edge contour weights must be non-negative')
     if args.cam_min_entropy < 0:
         raise ValueError('--cam_min_entropy must be non-negative')
     if args.cam_min_entropy > args.cam_target_entropy:

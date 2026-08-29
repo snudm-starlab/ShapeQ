@@ -39,6 +39,11 @@ BN_PATIENCE="${BN_PATIENCE:-0}"   # 0 disables BN-loss early stopping
 # base loss (working recipe)
 L_ONEHOT="${L_ONEHOT:-0.3}"; L_BN="${L_BN:-1.0}"; L_TV="${L_TV:-0.3}"
 L_L2="${L_L2:-0.5}"; L_EDGE="${L_EDGE:-0.3}"; L_SHAPE="${L_SHAPE:-0}"
+# contour=새 multi-scale contour continuity, entropy=보존된 기존 edge entropy
+EDGE_MODE="${EDGE_MODE:-contour}"
+EDGE_DIRECTION_W="${EDGE_DIRECTION_W:-1.0}"
+EDGE_ISOLATION_W="${EDGE_ISOLATION_W:-0.5}"
+EDGE_MULTISCALE_W="${EDGE_MULTISCALE_W:-0.5}"
 L_CAM="${L_CAM:-0.0}"   # entropy loss; fixed-area 실험에서는 off
 E_CAM_MIN="${E_CAM_MIN:-2.5}"; E_CAM="${E_CAM:-3.0}"; E_EDGE="${E_EDGE:-8.7}"
 CAM_ENTROPY_MIN_STAGE="${CAM_ENTROPY_MIN_STAGE:-1}"
@@ -76,7 +81,8 @@ echo "=============================================================="
 echo "  Adaptive multi-erase 생성 실험"
 echo "  stages=${STAGES_RES} iters=${STAGES_ITERS}  class=${TARGET_CLASS}"
 echo "  lr=${LR} bn_patience=${BN_PATIENCE}"
-echo "  shape=${L_SHAPE} patch=${PATCH} cam=${L_CAM}/H[${E_CAM_MIN},${E_CAM}] cam_compact=${L_CAM_COMPACT} edge=${L_EDGE}/E${E_EDGE} tv=${L_TV}"
+echo "  shape=${L_SHAPE} patch=${PATCH} cam=${L_CAM}/H[${E_CAM_MIN},${E_CAM}] cam_compact=${L_CAM_COMPACT} tv=${L_TV}"
+echo "  edge=${L_EDGE} mode=${EDGE_MODE} dir/iso/ms=${EDGE_DIRECTION_W}/${EDGE_ISOLATION_W}/${EDGE_MULTISCALE_W} legacy_entropy_target=${E_EDGE}"
 echo "  shape_min_stage=${SHAPE_MIN_STAGE} warmup=${SHAPE_WARMUP_ITERS} ramp=${SHAPE_RAMP_ITERS}"
 echo "  cam_entropy_min_stage=${CAM_ENTROPY_MIN_STAGE} warmup=${CAM_ENTROPY_WARMUP_ITERS} ramp=${CAM_ENTROPY_RAMP_ITERS}"
 echo "  cam_area=${L_CAM_AREA}/A[${CAM_AREA_MIN},${CAM_AREA_MAX}] threshold=${CAM_AREA_THRESHOLD} temperature=${CAM_AREA_TEMPERATURE}"
@@ -102,6 +108,10 @@ CUDA_VISIBLE_DEVICES="${GPU}" python -u shapeq_adaptive_erase.py \
     --stage_transition_noise 0.02 \
     --lambda_onehot "${L_ONEHOT}" --lambda_bn "${L_BN}" --lambda_tv "${L_TV}" \
     --lambda_l2 "${L_L2}" --lambda_edge "${L_EDGE}" --lambda_shape "${L_SHAPE}" \
+    --edge_loss_mode "${EDGE_MODE}" \
+    --edge_direction_weight "${EDGE_DIRECTION_W}" \
+    --edge_isolation_weight "${EDGE_ISOLATION_W}" \
+    --edge_multiscale_weight "${EDGE_MULTISCALE_W}" \
     --lambda_cam "${L_CAM}" --cam_min_entropy "${E_CAM_MIN}" \
     --cam_entropy_min_stage "${CAM_ENTROPY_MIN_STAGE}" \
     --cam_entropy_warmup_iters "${CAM_ENTROPY_WARMUP_ITERS}" \
