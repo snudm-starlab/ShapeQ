@@ -12,6 +12,9 @@
 #                               없으면 .../gen 로 자동 폴백)
 #   SKIP_PICKLE=1              pickle 이 이미 있으면 [2] 단계 생략
 #   PKL_DIR_OVERRIDE=/path     pickle 출력/입력 디렉터리 강제 지정
+#   PROXY_QAT=1                15 epoch proxy QAT + 마지막 validation 1회
+#   PROXY_EPOCHS=15            proxy의 총 epoch (warm-up 4 epoch 포함)
+#   PROXY_TRAIN_ITERS=200      epoch당 update 수
 #
 # 예)
 #   DATA_PATH=/your/imagenet bash scripts/loss_pipeline/run_qat_only.sh full 0
@@ -94,6 +97,9 @@ write_hocon "${HOCON}" "${GDP}" "${GLP}"
 # [4] Stage2 QAT
 # ---------------------------------------------------------------------------
 echo ">>> [3/3] QAT 시작 ($(date '+%F %T'))"
+if [ "${PROXY_QAT}" = "1" ]; then
+    echo ">>> proxy: epochs=${PROXY_EPOCHS}, train_iters=${PROXY_TRAIN_ITERS}, eval_interval=${PROXY_EVAL_INTERVAL}"
+fi
 torchrun --nproc_per_node 1 --master_port "${MASTER_PORT}" \
     main_direct.py \
     --conf_path "${HOCON}" \
@@ -101,7 +107,8 @@ torchrun --nproc_per_node 1 --master_port "${MASTER_PORT}" \
     --lambda_cam "${QAT_LAMBDA_CAM}" \
     --lambda_pert "${QAT_LAMBDA_PERT}" \
     --d_zero "${QAT_D_ZERO}" \
-    --tau_selce "${QAT_TAU_SELCE}"
+    --tau_selce "${QAT_TAU_SELCE}" \
+    "${QAT_RUNTIME_ARGS[@]}"
 
 echo ">>> [${SETTING}] QAT 완료 ($(date '+%F %T'))"
 echo ">>> 정확도: log/${MODEL}_${DATASET}/ 아래 train_test.log 및 이 로그의 'Top1 Accuracy' 참조"

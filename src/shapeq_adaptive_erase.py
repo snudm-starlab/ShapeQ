@@ -1,9 +1,9 @@
 """
 Adaptive Multi-Erase 실험용 생성기 (원본 엔진 비침습 확장).
 
-원본 shapeq_coarse2fine_advanced4.py 는 **전혀 수정하지 않고**, 여기서
-CoarseToFineGenerator 를 상속해 erasing 부분만 confidence-gated cascade 로
-교체한다. 새 코드가 문제 있으면 그냥 원본 wrapper 를 쓰면 되므로 되돌리기가 안전하다.
+CoarseToFineGenerator 를 상속해 confidence-gated cascade와 실험 기능을 추가한다.
+부모 파일에는 기본 동작을 보존하는 label 생성 hook만 추가했으며, balanced label
+schedule은 이 subclass에서 명시적으로 켰을 때만 사용한다.
 
   - 원본 wrapper (shapeq_coarse2fine_multistage.py): 단일 erase (검증된 기존 동작)
   - 이 파일:                                          adaptive cascade erase
@@ -94,6 +94,19 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
 
     def __init__(self, args):
         super().__init__(args)
+        self._balanced_label_schedule = None
+        self._last_shape_active = 0
+        self._last_shape_margin = 0.0
+        self._last_shape_satisfied_ratio = 0.0
+        self._last_shape_selected_patches = 0.0
+        self._last_shape_selected_patches_min = 0
+        self._last_shape_selected_patches_max = 0
+        self._last_shape_shuffled_image = None
+        self._last_shape_foreground_mask = None
+        self._last_shape_lowpass_image = None
+        self._last_shape_lowpass_size = 0
+        self._last_erase_margin = 0.0
+        self._last_erase_satisfied_ratio = 0.0
         self._reset_cam_anchor_state()
         self._reset_soft_cam_state()
 
@@ -114,6 +127,50 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
         self._reset_soft_cam_state()
         return super().optimize(batch_idx=batch_idx)
 
+    def _create_labels(self, batch_idx):
+        """Return a deterministic, globally balanced label batch when enabled."""
+        args = self.args
+        if args.target_class >= 0 or not getattr(args, 'balanced_labels', False):
+            return super()._create_labels(batch_idx)
+
+        if args.total_images % args.batch_size != 0:
+            raise ValueError(
+                '--balanced_labels currently requires total_images to be '
+                'divisible by batch_size so no padded images are saved: '
+                f'{args.total_images} % {args.batch_size} != 0')
+
+        if self._balanced_label_schedule is None:
+            total = int(args.total_images)
+            classes = int(args.num_classes)
+            seed = int(args.seed) if args.seed is not None else 0
+
+            # Every class receives floor(total/classes) images and only
+            # total%classes classes receive one extra image. Rotate which
+            # classes receive the extra image, then shuffle sample order so
+            # each optimization batch contains a broad class mixture.
+            class_offset = seed % classes
+            schedule = (torch.arange(total, dtype=torch.long)
+                        + class_offset) % classes
+            schedule_generator = torch.Generator(device='cpu')
+            schedule_generator.manual_seed(seed + 20011)
+            permutation = torch.randperm(total, generator=schedule_generator)
+            self._balanced_label_schedule = schedule[permutation]
+
+            counts = torch.bincount(
+                self._balanced_label_schedule, minlength=classes)
+            print(
+                f"  [Balanced Labels] total={total}, classes={classes}, "
+                f"per_class={int(counts.min())}-{int(counts.max())}, "
+                f"missing={int((counts == 0).sum())}, seed={seed}")
+
+        start = batch_idx * args.batch_size
+        end = start + args.batch_size
+        if end > self._balanced_label_schedule.numel():
+            raise IndexError(
+                f'balanced label slice [{start}:{end}] exceeds schedule size '
+                f'{self._balanced_label_schedule.numel()}')
+        return self._balanced_label_schedule[start:end].to(self.device)
+
     def _reset_soft_cam_state(self):
         """배치 사이에서 soft-CAM union/EMA가 섞이지 않도록 초기화한다."""
         self._soft_cam_ema = None
@@ -121,6 +178,116 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
         self._last_soft_cam_area = 0.0
         self._last_edge_background_ratio = 0.0
         self._last_edge_background_loss = 0.0
+
+    def _cam_foreground_patch_shuffle(self, images, cam):
+        """CAM foreground와 겹치는 macro patch만 샘플별로 재배치한다.
+
+        CAM의 누적 질량으로 foreground patch를 선택하되, 선택 결과는
+        ``detach``된 CAM에만 의존한다. 따라서 latent가 CAM mask 자체를
+        움직여 shape loss를 우회할 수 없다. 선택되지 않은 patch는 identity
+        mapping으로 남아 background가 보존된다.
+
+        Returns:
+            shuffled: foreground macro patch만 섞은 이미지
+            valid: 최소 patch 수를 만족하고 CAM 질량이 있는 샘플 mask
+            selected_counts: 샘플별 선택 patch 수
+            foreground_mask: shape gradient가 허용되는 macro-patch mask
+        """
+        patch_size = int(self.args.patch_size)
+        batch, channels, height, width = images.shape
+        if height % patch_size != 0 or width % patch_size != 0:
+            raise ValueError(
+                f'image size ({height}x{width}) must be divisible by '
+                f'patch_size ({patch_size})')
+
+        grid_h = height // patch_size
+        grid_w = width // patch_size
+        num_patches = grid_h * grid_w
+        min_patches = int(getattr(
+            self.args, 'shape_cam_min_patches', 3))
+        max_patches = int(getattr(
+            self.args, 'shape_cam_max_patches', num_patches))
+        max_patches = min(max_patches, num_patches)
+        mass_fraction = float(getattr(
+            self.args, 'shape_cam_mass_fraction', 0.7))
+
+        # CAM은 mask 선택에만 사용한다. 전체 patch 단위 평균을 사용하므로
+        # 불규칙한 pixel mask 경계가 새로운 shortcut으로 생기지 않는다.
+        with torch.no_grad():
+            cam_up = F.interpolate(
+                cam.detach().clamp_min(0).unsqueeze(1),
+                size=(height, width), mode='bilinear', align_corners=False)
+            patch_mass = F.avg_pool2d(
+                cam_up, kernel_size=patch_size, stride=patch_size,
+            ).flatten(1)
+            total_mass = patch_mass.sum(dim=1)
+
+            gather_map = torch.arange(
+                num_patches, device=images.device,
+            ).unsqueeze(0).repeat(batch, 1)
+            selected_patch_mask = torch.zeros(
+                batch, num_patches, dtype=torch.bool, device=images.device)
+            valid = total_mass > 1e-8
+            selected_counts = torch.zeros(
+                batch, dtype=torch.long, device=images.device)
+
+            for sample_idx in range(batch):
+                if not valid[sample_idx].item():
+                    continue
+                order = torch.argsort(
+                    patch_mass[sample_idx], descending=True)
+                cumulative = torch.cumsum(
+                    patch_mass[sample_idx, order], dim=0)
+                required_mass = mass_fraction * total_mass[sample_idx]
+                count = int((cumulative < required_mass).sum().item()) + 1
+                count = max(min_patches, min(count, max_patches))
+                if count < min_patches or count < 2:
+                    valid[sample_idx] = False
+                    continue
+
+                selected = order[:count]
+                # 무작위 순서 위에서 cyclic shift하면 선택된 patch 모두가
+                # 반드시 다른 위치로 이동한다(우연한 fixed point 방지).
+                random_order = selected[torch.randperm(
+                    count, device=images.device,
+                    generator=self._shape_shuffle_gen)]
+                gather_map[sample_idx, random_order] = random_order.roll(1)
+                selected_patch_mask[sample_idx, selected] = True
+                selected_counts[sample_idx] = count
+
+        patches = images.view(
+            batch, channels, grid_h, patch_size, grid_w, patch_size)
+        patches = patches.permute(0, 1, 2, 4, 3, 5).contiguous()
+        patches = patches.view(
+            batch, channels, num_patches, patch_size, patch_size)
+        gather_index = gather_map[:, None, :, None, None].expand_as(patches)
+        shuffled = torch.gather(patches, dim=2, index=gather_index)
+        shuffled = shuffled.view(
+            batch, channels, grid_h, grid_w, patch_size, patch_size)
+        shuffled = shuffled.permute(0, 1, 2, 4, 3, 5).contiguous()
+        shuffled = shuffled.view(batch, channels, height, width)
+        foreground_mask = selected_patch_mask.view(
+            batch, 1, grid_h, grid_w).to(images.dtype)
+        foreground_mask = foreground_mask.repeat_interleave(
+            patch_size, dim=2).repeat_interleave(patch_size, dim=3)
+        # background 값뿐 아니라 shape-loss gradient도 고정한다. Background는
+        # main/BN loss로는 계속 업데이트되지만 이 perturbation을 만족시키기
+        # 위한 별도 shortcut으로 사용될 수 없다.
+        shuffled = (shuffled * foreground_mask
+                    + images.detach() * (1.0 - foreground_mask))
+        return shuffled, valid, selected_counts, foreground_mask.detach()
+
+    @staticmethod
+    def _target_logit_margin(logits, labels):
+        """Return target logit minus the strongest non-target logit."""
+        target = logits.gather(1, labels.unsqueeze(1)).squeeze(1)
+        top2_values, top2_indices = logits.topk(k=2, dim=1)
+        strongest_other = torch.where(
+            top2_indices[:, 0] == labels,
+            top2_values[:, 1],
+            top2_values[:, 0],
+        )
+        return target - strongest_other
 
     def _cam_to_soft_image_mask(self, cam, image_size):
         """ReLU CAM을 differentiable threshold 기반 soft image mask로 변환.
@@ -204,25 +371,55 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
 
     def _save_cam_visualization(self, latent, labels, stage_idx, resolution,
                                 iteration):
-        """기존 CAM 시각화와 함께 실제 edge용 soft union mask를 저장."""
+        """기존 CAM과 foreground-shuffle/soft-union 진단 이미지를 저장."""
         super()._save_cam_visualization(
             latent, labels, stage_idx, resolution, iteration)
-        if self._soft_cam_ema is None:
-            return
         cam_dir = os.path.join(
             self.args.output_dir,
             f'stage{stage_idx}_{resolution}x{resolution}',
             'cam',
         )
         os.makedirs(cam_dir, exist_ok=True)
-        soft_mask_vis = self._soft_cam_ema.detach().cpu().expand(
-            -1, 3, -1, -1).clamp(0, 1)
-        save_image(
-            soft_mask_vis,
-            os.path.join(cam_dir, f'softcam_union_iter{iteration:05d}.png'),
-            nrow=8,
-            padding=2,
-        )
+        if self._last_shape_shuffled_image is not None:
+            shuffled_vis = self._normalize_for_save(
+                self._last_shape_shuffled_image)
+            save_image(
+                shuffled_vis,
+                os.path.join(
+                    cam_dir, f'shape_shuffle_iter{iteration:05d}.png'),
+                nrow=8,
+                padding=2,
+            )
+        if self._last_shape_foreground_mask is not None:
+            foreground_vis = self._last_shape_foreground_mask.detach().cpu()
+            foreground_vis = foreground_vis.expand(-1, 3, -1, -1).clamp(0, 1)
+            save_image(
+                foreground_vis,
+                os.path.join(
+                    cam_dir, f'shape_foreground_iter{iteration:05d}.png'),
+                nrow=8,
+                padding=2,
+            )
+        if self._last_shape_lowpass_image is not None:
+            lowpass_vis = self._normalize_for_save(
+                self._last_shape_lowpass_image)
+            save_image(
+                lowpass_vis,
+                os.path.join(
+                    cam_dir, f'shape_lowpass_iter{iteration:05d}.png'),
+                nrow=8,
+                padding=2,
+            )
+        if self._soft_cam_ema is not None:
+            soft_mask_vis = self._soft_cam_ema.detach().cpu().expand(
+                -1, 3, -1, -1).clamp(0, 1)
+            save_image(
+                soft_mask_vis,
+                os.path.join(
+                    cam_dir, f'softcam_union_iter{iteration:05d}.png'),
+                nrow=8,
+                padding=2,
+            )
 
     @staticmethod
     def _cam_probability_and_centroid(features, weights):
@@ -691,6 +888,9 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
         erased_mask = None   # [B,1,H,W], 1=erased(가림)
         last_erased_image = None
         adv_sum = 0.0
+        margin_sum = 0.0
+        margin_satisfied = 0
+        margin_count = 0
 
         for k in range(k_max):
             active_idx = active.nonzero(as_tuple=True)[0]
@@ -756,7 +956,7 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
                 updated_mask = torch.clamp(active_erased_mask + new_erase, 0, 1)
                 erased_mask[active_idx] = updated_mask
 
-            # ---- erased 이미지 (grad 는 안 지운 픽셀로만) → CE → backward ----
+            # ---- erased 이미지 (grad 는 안 지운 픽셀로만) → bounded loss ----
             fill = image2.detach().mean(dim=[2, 3], keepdim=True)
             erased_image = image2 * (1 - updated_mask) + fill * updated_mask
             erased_aug = self._random_jitter(
@@ -766,14 +966,29 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
             out_er = self.teacher_model(erased_aug)
             self.bn_matcher.enabled = True
 
+            # ``ce``는 기존 동작이다. ``target_margin``은 erased view를
+            # confidence 1까지 계속 밀지 않고, target이 strongest competitor보다
+            # 지정 margin만큼 높아지는 순간 gradient를 0으로 만든다.
+            loss_mode = getattr(args, 'erase_loss_mode', 'ce')
+            if loss_mode == 'target_margin':
+                target_margin = float(getattr(args, 'erase_margin', 1.0))
+                margins = self._target_logit_margin(out_er, labels_active)
+                loss_per_sample = F.relu(target_margin - margins)
+                with torch.no_grad():
+                    margin_sum += margins.sum().item()
+                    margin_satisfied += int(
+                        (margins >= target_margin).sum().item())
+                    margin_count += int(margins.numel())
+            else:
+                loss_per_sample = F.cross_entropy(
+                    out_er, labels_active, reduction='none')
+
             # 나중 round에 남은 몇 샘플의 gradient가 커지지 않도록
             # active 수가 아닌 원래 batch 크기로 정규화한다.
-            ce_per_sample = F.cross_entropy(
-                out_er, labels_active, reduction='none')
-            ce_k = ce_per_sample.sum() / B
+            round_loss = loss_per_sample.sum() / B
             w_k = decay ** k
-            (args.lambda_adv_erase * w_k * ce_k).backward()
-            adv_sum += (w_k * ce_k).item()
+            (args.lambda_adv_erase * w_k * round_loss).backward()
+            adv_sum += (w_k * round_loss).item()
             round_counts[active_idx] += 1
 
             if getattr(args, 'save_cam_vis', False):
@@ -787,6 +1002,14 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
                 keep &= conf_k >= conf_drop * prev_conf[active_idx]
                 active[active_idx] = keep
                 prev_conf[active_idx] = conf_k
+
+        if margin_count > 0:
+            self._last_erase_margin = margin_sum / margin_count
+            self._last_erase_satisfied_ratio = (
+                margin_satisfied / margin_count)
+        else:
+            self._last_erase_margin = 0.0
+            self._last_erase_satisfied_ratio = 0.0
 
         if getattr(args, 'save_cam_vis', False) and erased_mask is not None:
             self._last_erased_image = last_erased_image
@@ -861,26 +1084,210 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
         shape_min_stage = int(getattr(args, 'shape_min_stage', 0))
         shape_warmup_iters = int(getattr(args, 'shape_warmup_iters', 0))
         shape_ramp_iters = int(getattr(args, 'shape_ramp_iters', 0))
+        shape_ramp_once = bool(getattr(args, 'shape_ramp_once', False))
+        self._last_shape_active = 0
+        self._last_shape_margin = 0.0
+        self._last_shape_satisfied_ratio = 0.0
+        self._last_shape_selected_patches = 0.0
+        self._last_shape_selected_patches_min = 0
+        self._last_shape_selected_patches_max = 0
+        self._last_shape_shuffled_image = None
+        self._last_shape_foreground_mask = None
+        self._last_shape_lowpass_image = None
+        self._last_shape_lowpass_size = 0
         if (args.use_shape_shuffle and args.lambda_shape > 0
-                and stage_idx >= shape_min_stage
-                and iteration >= shape_warmup_iters):
-            if shape_ramp_iters > 0:
-                ramp_progress = min(
-                    1.0,
-                    max(0.0, (iteration - shape_warmup_iters) / shape_ramp_iters)
-                )
+                and stage_idx >= shape_min_stage):
+            if shape_ramp_once and stage_idx > shape_min_stage:
+                ramp_progress = 1.0
+            elif iteration < shape_warmup_iters:
+                ramp_progress = 0.0
+            elif shape_ramp_iters > 0:
+                ramp_progress = min(1.0, max(
+                    0.0,
+                    (iteration - shape_warmup_iters) / shape_ramp_iters,
+                ))
             else:
                 ramp_progress = 1.0
             shape_weight = args.lambda_shape * ramp_progress
 
         if shape_weight > 0:
+            shape_mode = getattr(args, 'shape_loss_mode', 'legacy')
             image_shuffle = self._latent_to_image(latent)
-            shuffled = patch_shuffle(image_shuffle, patch_size=args.patch_size)
-            self.bn_matcher.enabled = False
-            output_shuffled = self.teacher_model(shuffled)
-            self.bn_matcher.enabled = True
-            shape_loss = F.softmax(output_shuffled, dim=1).max(1)[0].mean()
-            (shape_weight * shape_loss).backward()
+            if shape_mode == 'target_margin':
+                clean_conf = F.softmax(output.detach(), dim=1).gather(
+                    1, labels.unsqueeze(1)).squeeze(1)
+                active = clean_conf >= float(
+                    getattr(args, 'shape_start_conf', 0.3))
+                active_idx = active.nonzero(as_tuple=True)[0]
+                self._last_shape_active = int(active_idx.numel())
+                if active_idx.numel() > 0:
+                    image_shuffle = image_shuffle.index_select(0, active_idx)
+                    labels_shuffle = labels.index_select(0, active_idx)
+                    shuffled = patch_shuffle(
+                        image_shuffle,
+                        patch_size=args.patch_size,
+                        generator=self._shape_shuffle_gen,
+                    )
+                    self.bn_matcher.enabled = False
+                    output_shuffled = self.teacher_model(shuffled)
+                    self.bn_matcher.enabled = True
+
+                    margins = self._target_logit_margin(
+                        output_shuffled, labels_shuffle)
+                    target_margin = float(getattr(args, 'shape_margin', 0.5))
+                    # Shuffling should make the target lose by at least margin.
+                    # The hinge stops pushing once spatial arrangement matters.
+                    shape_loss = F.relu(margins + target_margin).sum() / labels.shape[0]
+                    self._last_shape_margin = margins.detach().mean().item()
+                    self._last_shape_satisfied_ratio = (
+                        (margins.detach() <= -target_margin).float().mean().item())
+                    (shape_weight * shape_loss).backward()
+            elif shape_mode == 'cam_relative_margin':
+                # 먼저 이미 target 단서가 생긴 샘플만 clean CAM probe 대상으로
+                # 좁힌다. CAM probe는 mask와 clean 기준 margin을 얻는 용도이며
+                # gradient/BN statistics에는 참여하지 않는다.
+                clean_conf_aug = F.softmax(output.detach(), dim=1).gather(
+                    1, labels.unsqueeze(1)).squeeze(1)
+                candidate = clean_conf_aug >= float(
+                    getattr(args, 'shape_start_conf', 0.3))
+                candidate_idx = candidate.nonzero(as_tuple=True)[0]
+                if candidate_idx.numel() > 0:
+                    candidate_images = image_shuffle.index_select(
+                        0, candidate_idx)
+                    candidate_labels = labels.index_select(0, candidate_idx)
+                    previous_bn_enabled = self.bn_matcher.enabled
+                    self.bn_matcher.enabled = False
+                    with torch.no_grad():
+                        output_clean = self.teacher_model(
+                            candidate_images.detach())
+                        clean_cam = self._get_cam_heatmap(
+                            candidate_labels).detach()
+                    self.bn_matcher.enabled = previous_bn_enabled
+
+                    (shuffled_candidates, valid_cam, selected_counts,
+                     foreground_mask) = self._cam_foreground_patch_shuffle(
+                         candidate_images, clean_cam)
+                    # vis_interval에서 실제로 어떤 patch가 선택/이동됐는지
+                    # 확인할 수 있도록 원래 batch 위치로 복원해 보관한다.
+                    self._last_shape_shuffled_image = (
+                        image_shuffle.detach().clone())
+                    self._last_shape_shuffled_image[candidate_idx] = (
+                        shuffled_candidates.detach())
+                    self._last_shape_foreground_mask = image_shuffle.new_zeros(
+                        image_shuffle.shape[0], 1,
+                        image_shuffle.shape[2], image_shuffle.shape[3])
+                    self._last_shape_foreground_mask[candidate_idx] = (
+                        foreground_mask)
+                    clean_conf = F.softmax(output_clean, dim=1).gather(
+                        1, candidate_labels.unsqueeze(1)).squeeze(1)
+                    valid = valid_cam & (
+                        clean_conf >= float(
+                            getattr(args, 'shape_start_conf', 0.3)))
+                    valid_idx = valid.nonzero(as_tuple=True)[0]
+                    self._last_shape_active = int(valid_idx.numel())
+
+                    if valid_idx.numel() > 0:
+                        selected_valid = selected_counts.index_select(
+                            0, valid_idx)
+                        self._last_shape_selected_patches = (
+                            selected_valid.float().mean().item())
+                        self._last_shape_selected_patches_min = int(
+                            selected_valid.min().item())
+                        self._last_shape_selected_patches_max = int(
+                            selected_valid.max().item())
+
+                        shuffled = shuffled_candidates.index_select(
+                            0, valid_idx)
+                        labels_shuffle = candidate_labels.index_select(
+                            0, valid_idx)
+                        clean_logits = output_clean.index_select(
+                            0, valid_idx)
+
+                        self.bn_matcher.enabled = False
+                        output_shuffled = self.teacher_model(shuffled)
+                        self.bn_matcher.enabled = previous_bn_enabled
+
+                        clean_margin = self._target_logit_margin(
+                            clean_logits, labels_shuffle).detach()
+                        shuffled_margin = self._target_logit_margin(
+                            output_shuffled, labels_shuffle)
+                        margin_drop = clean_margin - shuffled_margin
+                        required_drop = float(getattr(
+                            args, 'shape_margin', 1.0))
+                        # clean margin을 더 키우는 우회는 차단하고, foreground
+                        # 배치가 바뀐 view의 target margin만 bounded하게 낮춘다.
+                        shape_loss = F.relu(
+                            required_drop - margin_drop).sum() / labels.shape[0]
+                        self._last_shape_margin = (
+                            margin_drop.detach().mean().item())
+                        self._last_shape_satisfied_ratio = (
+                            (margin_drop.detach() >= required_drop)
+                            .float().mean().item())
+                        (shape_weight * shape_loss).backward()
+            elif shape_mode in ('lowpass_margin',
+                                 'multiscale_lowpass_margin'):
+                # Fine texture를 제거한 view 자체가 target을 판별할 수 있도록
+                # positive structural signal을 준다. Hinge를 만족하면 더 높은
+                # confidence로 계속 밀지 않아 다른 loss와의 충돌을 제한한다.
+                clean_conf = F.softmax(output.detach(), dim=1).gather(
+                    1, labels.unsqueeze(1)).squeeze(1)
+                active = clean_conf >= float(
+                    getattr(args, 'shape_start_conf', 0.3))
+                active_idx = active.nonzero(as_tuple=True)[0]
+                self._last_shape_active = int(active_idx.numel())
+                if active_idx.numel() > 0:
+                    active_images = image_shuffle.index_select(0, active_idx)
+                    labels_shape = labels.index_select(0, active_idx)
+                    if shape_mode == 'multiscale_lowpass_margin':
+                        lowpass_sizes = getattr(
+                            args, 'shape_lowpass_sizes', [28, 40, 56])
+                        lowpass_size = int(
+                            lowpass_sizes[iteration % len(lowpass_sizes)])
+                    else:
+                        lowpass_size = int(getattr(
+                            args, 'shape_lowpass_size', 56))
+                    self._last_shape_lowpass_size = lowpass_size
+                    lowpass = F.interpolate(
+                        active_images, size=(lowpass_size, lowpass_size),
+                        mode='area')
+                    lowpass = F.interpolate(
+                        lowpass, size=active_images.shape[-2:],
+                        mode='bilinear', align_corners=False)
+
+                    # 진단 이미지는 원래 batch 순서로 복원한다. Gate 전 샘플은
+                    # clean image로 남아 어느 샘플부터 loss가 켜졌는지 보인다.
+                    self._last_shape_lowpass_image = (
+                        image_shuffle.detach().clone())
+                    self._last_shape_lowpass_image[active_idx] = (
+                        lowpass.detach())
+
+                    previous_bn_enabled = self.bn_matcher.enabled
+                    self.bn_matcher.enabled = False
+                    output_lowpass = self.teacher_model(lowpass)
+                    self.bn_matcher.enabled = previous_bn_enabled
+
+                    margins = self._target_logit_margin(
+                        output_lowpass, labels_shape)
+                    required_margin = float(getattr(
+                        args, 'shape_margin', 1.0))
+                    shape_loss = F.relu(
+                        required_margin - margins).sum() / labels.shape[0]
+                    self._last_shape_margin = margins.detach().mean().item()
+                    self._last_shape_satisfied_ratio = (
+                        (margins.detach() >= required_margin)
+                        .float().mean().item())
+                    (shape_weight * shape_loss).backward()
+            else:
+                # Exact legacy objective retained for rollback/A-B comparison.
+                shuffled = patch_shuffle(
+                    image_shuffle, patch_size=args.patch_size)
+                self.bn_matcher.enabled = False
+                output_shuffled = self.teacher_model(shuffled)
+                self.bn_matcher.enabled = True
+                shape_loss = F.softmax(
+                    output_shuffled, dim=1).max(1)[0].mean()
+                self._last_shape_active = int(labels.shape[0])
+                (shape_weight * shape_loss).backward()
 
         # ── Backward pass 3: [교체] confidence-gated cascade erasing ──
         # timing 게이트: (1) stage 게이트 (2) N iter 마다 (3) clean confidence 임계
@@ -888,6 +1295,8 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
         erase_round_counts = torch.zeros(
             labels.shape[0], dtype=torch.long, device=labels.device)
         erase_active_start = 0
+        self._last_erase_margin = 0.0
+        self._last_erase_satisfied_ratio = 0.0
         if args.use_cam_erasing and args.lambda_adv_erase > 0:
             # erase를 실행하지 않은 iteration에 이전 시각화가
             # 재사용되지 않도록 매번 초기화한다.
@@ -971,10 +1380,40 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
                     f"range={erase_rounds_min}-{erase_rounds_max},"
                     f"hist={hist_str}): {adv_erase_loss.item():.4f} | "
                 )
+                if getattr(args, 'erase_loss_mode', 'ce') == 'target_margin':
+                    adv_erase_str += (
+                        f"EraseMargin(mean={self._last_erase_margin:.3f},"
+                        f"sat={self._last_erase_satisfied_ratio:.2f}) | "
+                    )
             shape_str = ""
             if args.use_shape_shuffle and args.lambda_shape > 0:
-                shape_str = (f"Shape(w={shape_weight:.4f}): "
-                             f"{shape_loss.item():.4f} | ")
+                shape_str = (
+                    f"Shape(w={shape_weight:.4f},"
+                    f"active={self._last_shape_active}): "
+                    f"{shape_loss.item():.4f}"
+                )
+                shape_mode = getattr(args, 'shape_loss_mode', 'legacy')
+                if shape_mode == 'target_margin':
+                    shape_str += (
+                        f"(margin={self._last_shape_margin:.3f},"
+                        f"sat={self._last_shape_satisfied_ratio:.2f})"
+                    )
+                elif shape_mode == 'cam_relative_margin':
+                    shape_str += (
+                        f"(drop={self._last_shape_margin:.3f},"
+                        f"sat={self._last_shape_satisfied_ratio:.2f},"
+                        f"patches={self._last_shape_selected_patches:.1f}"
+                        f"[{self._last_shape_selected_patches_min}-"
+                        f"{self._last_shape_selected_patches_max}])"
+                    )
+                elif shape_mode in ('lowpass_margin',
+                                     'multiscale_lowpass_margin'):
+                    shape_str += (
+                        f"(lowpass_margin={self._last_shape_margin:.3f},"
+                        f"sat={self._last_shape_satisfied_ratio:.2f},"
+                        f"size={self._last_shape_lowpass_size})"
+                    )
+                shape_str += " | "
             print(f"[Stage{stage_idx} "
                   f"Iter {iteration:05d}] "
                   f"Loss: {total_loss.item():.4f} | "
@@ -1023,7 +1462,16 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
                 self, '_last_edge_background_loss', 0.0),
             'shape': shape_loss.item(),
             'shape_weight': shape_weight,
+            'shape_active': self._last_shape_active,
+            'shape_margin': self._last_shape_margin,
+            'shape_satisfied_ratio': self._last_shape_satisfied_ratio,
+            'shape_selected_patches': self._last_shape_selected_patches,
+            'shape_selected_patches_min': self._last_shape_selected_patches_min,
+            'shape_selected_patches_max': self._last_shape_selected_patches_max,
+            'shape_lowpass_size': self._last_shape_lowpass_size,
             'adv_erase': adv_erase_loss.item(),
+            'erase_margin': self._last_erase_margin,
+            'erase_satisfied_ratio': self._last_erase_satisfied_ratio,
             'l2': l2_loss.item(),
             'grad': grad_norm,
             'cam_entropy': getattr(self, '_last_cam_entropy', 0.0),
@@ -1051,7 +1499,11 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
         with open(loss_path, 'w') as f:
             f.write(
                 "stage\tresolution\titeration\ttotal\tonehot\tbn\ttv\tcam\t"
-                "shape\tedge\tgrad\tcam_entropy\tadv_erase\t"
+                "shape\tshape_weight\tshape_active\tshape_margin\t"
+                "shape_satisfied_ratio\tshape_selected_patches\t"
+                "shape_selected_patches_min\tshape_selected_patches_max\t"
+                "shape_lowpass_size\tedge\tgrad\tcam_entropy\tadv_erase\t"
+                "erase_margin\terase_satisfied_ratio\t"
                 "erase_rounds_mean\terase_rounds_min\terase_rounds_max\t"
                 "erase_active_start\terase_round_hist\t"
                 "edge_direction\tedge_isolation\tedge_multiscale\t"
@@ -1064,9 +1516,19 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
                     f"{m['total']:.6f}\t{m['onehot']:.6f}\t"
                     f"{m['bn']:.6f}\t{m.get('tv', 0.0):.6f}\t"
                     f"{m.get('cam', 0.0):.6f}\t{m.get('shape', 0.0):.6f}\t"
+                    f"{m.get('shape_weight', 0.0):.6f}\t"
+                    f"{m.get('shape_active', 0)}\t"
+                    f"{m.get('shape_margin', 0.0):.6f}\t"
+                    f"{m.get('shape_satisfied_ratio', 0.0):.6f}\t"
+                    f"{m.get('shape_selected_patches', 0.0):.6f}\t"
+                    f"{m.get('shape_selected_patches_min', 0)}\t"
+                    f"{m.get('shape_selected_patches_max', 0)}\t"
+                    f"{m.get('shape_lowpass_size', 0)}\t"
                     f"{m.get('edge', 0.0):.6f}\t{m['grad']:.6f}\t"
                     f"{m.get('cam_entropy', 0.0):.6f}\t"
                     f"{m.get('adv_erase', 0.0):.6f}\t"
+                    f"{m.get('erase_margin', 0.0):.6f}\t"
+                    f"{m.get('erase_satisfied_ratio', 0.0):.6f}\t"
                     f"{m.get('erase_rounds_mean', 0.0):.6f}\t"
                     f"{m.get('erase_rounds_min', 0)}\t"
                     f"{m.get('erase_rounds_max', 0)}\t"
@@ -1093,6 +1555,12 @@ def parse_args():
     # Base parser로 넘길 옵션(예: --lambda_cam)이 adaptive 전용 옵션
     # (--lambda_cam_area)의 축약형으로 잘못 소비되지 않도록 abbreviation을 끈다.
     ap = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    ap.add_argument('--balanced_labels', action='store_true',
+                    help='target_class=-1일 때 전체 생성량을 클래스별로 균등 배분')
+    ap.add_argument('--batch_start', type=int, default=0,
+                    help='global batch 시작 index (inclusive; 분산 생성용)')
+    ap.add_argument('--batch_end', type=int, default=None,
+                    help='global batch 끝 index (exclusive; 분산 생성용)')
     ap.add_argument('--erase_k_max', type=int, default=3,
                     help='cascade 최대 round 수 (forward 폭주 방지 하드캡)')
     ap.add_argument('--erase_conf_drop', type=float, default=0.6,
@@ -1101,6 +1569,11 @@ def parse_args():
                     help='정지 절대하한: 남은 confidence p_k < 이 값이면 stop')
     ap.add_argument('--erase_round_decay', type=float, default=1.0,
                     help='round별 loss 가중 감쇠(w_k = decay**k)')
+    ap.add_argument('--erase_loss_mode', choices=['ce', 'target_margin'],
+                    default='ce',
+                    help='ce=기존 erased CE, target_margin=판별 margin 달성 후 gradient 0')
+    ap.add_argument('--erase_margin', type=float, default=1.0,
+                    help='target_margin erase에서 target-vs-best-other logit margin')
     ap.add_argument('--erase_start_conf', type=float, default=0.0,
                     help='timing 게이트: clean confidence 가 이 값 이상일 때만 erase')
     ap.add_argument('--erase_min_stage', type=int, default=0,
@@ -1113,6 +1586,33 @@ def parse_args():
                     help='각 적용 stage 시작 후 shape-shuffle를 끄는 iteration 수')
     ap.add_argument('--shape_ramp_iters', type=int, default=0,
                     help='warm-up 후 lambda_shape가 목표값까지 선형 증가하는 iteration 수')
+    ap.add_argument('--shape_ramp_once', action='store_true',
+                    help='shape ramp를 최초 적용 stage에서만 수행하고 이후 stage는 full weight')
+    ap.add_argument('--shape_loss_mode',
+                    choices=['legacy', 'target_margin', 'cam_relative_margin',
+                             'lowpass_margin', 'multiscale_lowpass_margin'],
+                    default='legacy',
+                    help='legacy=shuffled max-confidence 최소화, '
+                         'target_margin=전체 shuffle 후 target이 경쟁 class에 지도록 bounded hinge, '
+                         'cam_relative_margin=CAM foreground macro-patch만 섞은 뒤 '
+                         'clean 대비 target margin 감소를 요구, '
+                         'lowpass_margin=고정 저해상도 view에서 positive target margin을 요구, '
+                         'multiscale_lowpass_margin=여러 저해상도를 순환')
+    ap.add_argument('--shape_margin', type=float, default=0.5,
+                    help='target_margin의 non-target 우위 또는 '
+                         'cam_relative_margin의 clean 대비 logit-margin 감소량')
+    ap.add_argument('--shape_start_conf', type=float, default=0.3,
+                    help='clean target confidence가 이 값 이상인 샘플만 shape loss 적용')
+    ap.add_argument('--shape_cam_mass_fraction', type=float, default=0.7,
+                    help='cam_relative_margin에서 선택할 CAM 누적 질량 비율')
+    ap.add_argument('--shape_cam_min_patches', type=int, default=3,
+                    help='CAM foreground shuffle에 필요한 최소 macro-patch 수')
+    ap.add_argument('--shape_cam_max_patches', type=int, default=8,
+                    help='CAM foreground로 선택할 최대 macro-patch 수')
+    ap.add_argument('--shape_lowpass_size', type=int, default=56,
+                    help='lowpass_margin의 downsample 해상도')
+    ap.add_argument('--shape_lowpass_sizes', type=str, default='28,40,56',
+                    help='multiscale_lowpass_margin에서 순환할 해상도 목록')
     ap.add_argument('--edge_loss_mode', choices=['entropy', 'contour'],
                     default='contour',
                     help='entropy=기존 edge concentration, '
@@ -1174,11 +1674,52 @@ def parse_args():
     args = base_parse_args()
     for key, val in vars(adaptive_ns).items():
         setattr(args, key, val)
+    try:
+        args.shape_lowpass_sizes = [
+            int(value.strip())
+            for value in args.shape_lowpass_sizes.split(',')
+            if value.strip()
+        ]
+    except ValueError as exc:
+        raise ValueError(
+            '--shape_lowpass_sizes must be comma-separated integers') from exc
     if min(args.edge_direction_weight,
            args.edge_isolation_weight,
            args.edge_multiscale_weight,
            args.edge_background_weight) < 0:
         raise ValueError('edge contour weights must be non-negative')
+    if args.batch_start < 0:
+        raise ValueError('--batch_start must be non-negative')
+    if args.batch_end is not None and args.batch_end <= args.batch_start:
+        raise ValueError('--batch_end must be greater than --batch_start')
+    if args.erase_margin < 0 or args.shape_margin < 0:
+        raise ValueError('erase/shape margins must be non-negative')
+    if not 0 <= args.shape_start_conf <= 1:
+        raise ValueError('--shape_start_conf must be in [0, 1]')
+    if not 0 < args.shape_cam_mass_fraction <= 1:
+        raise ValueError('--shape_cam_mass_fraction must be in (0, 1]')
+    if args.shape_cam_min_patches < 2:
+        raise ValueError('--shape_cam_min_patches must be at least 2')
+    if args.shape_cam_max_patches < args.shape_cam_min_patches:
+        raise ValueError(
+            '--shape_cam_max_patches must be >= --shape_cam_min_patches')
+    if not 1 <= args.shape_lowpass_size <= args.img_size:
+        raise ValueError(
+            '--shape_lowpass_size must be between 1 and img_size')
+    if (not args.shape_lowpass_sizes
+            or any(size < 1 or size > args.img_size
+                   for size in args.shape_lowpass_sizes)):
+        raise ValueError(
+            'every --shape_lowpass_sizes value must be between 1 and img_size')
+    if (args.shape_loss_mode == 'cam_relative_margin'
+            and args.img_size % args.patch_size != 0):
+        raise ValueError(
+            'cam_relative_margin requires img_size divisible by patch_size')
+    if (args.shape_loss_mode == 'cam_relative_margin'
+            and args.shape_cam_min_patches
+            > (args.img_size // args.patch_size) ** 2):
+        raise ValueError(
+            'shape_cam_min_patches exceeds the number of macro patches')
     if not 0 <= args.soft_cam_threshold <= 1:
         raise ValueError('--soft_cam_threshold must be in [0, 1]')
     if args.soft_cam_temperature <= 0:
@@ -1215,15 +1756,38 @@ def parse_args():
 def main():
     args = parse_args()
     num_batches = math.ceil(args.total_images / args.batch_size)
+    batch_start = int(args.batch_start)
+    batch_end = (num_batches if args.batch_end is None
+                 else int(args.batch_end))
+    if batch_start >= num_batches:
+        raise ValueError(
+            f'batch_start={batch_start} must be smaller than num_batches={num_batches}')
+    if batch_end > num_batches:
+        raise ValueError(
+            f'batch_end={batch_end} exceeds num_batches={num_batches}')
 
     print(f"\n  [Adaptive Multi-Erase Mode]")
     print(f"  k_max={args.erase_k_max}  conf_drop={args.erase_conf_drop}  "
           f"conf_abs={args.erase_conf_abs}  round_decay={args.erase_round_decay}")
+    print(f"  erase_loss={args.erase_loss_mode}  margin={args.erase_margin}")
     print(f"  start_conf={args.erase_start_conf}  min_stage={args.erase_min_stage}  "
           f"every={args.erase_every}  round_ratio(cam_erase_ratio)={args.cam_erase_ratio}")
     print(f"  shape_min_stage={args.shape_min_stage}  "
           f"shape_warmup_iters={args.shape_warmup_iters}  "
           f"shape_ramp_iters={args.shape_ramp_iters}")
+    print(f"  shape_loss={args.shape_loss_mode}  margin={args.shape_margin}  "
+          f"start_conf={args.shape_start_conf}  ramp_once={args.shape_ramp_once}")
+    if args.shape_loss_mode == 'cam_relative_margin':
+        print(f"  shape_cam_foreground=mass{args.shape_cam_mass_fraction}  "
+              f"patches=[{args.shape_cam_min_patches}, "
+              f"{args.shape_cam_max_patches}]  patch_size={args.patch_size}")
+    elif args.shape_loss_mode == 'lowpass_margin':
+        print(f"  shape_lowpass_size={args.shape_lowpass_size}  "
+              f"required_target_margin={args.shape_margin}")
+    elif args.shape_loss_mode == 'multiscale_lowpass_margin':
+        print(f"  shape_lowpass_sizes={args.shape_lowpass_sizes}  "
+              f"schedule=iteration-cycle  "
+              f"required_target_margin={args.shape_margin}")
     print(f"  cam_entropy_band=[{args.cam_min_entropy}, "
           f"{args.cam_target_entropy}]")
     print(f"  cam_entropy_min_stage={args.cam_entropy_min_stage}  "
@@ -1241,13 +1805,15 @@ def main():
           f"selection=clean@stage{args.cam_area_min_stage}/"
           f"iter{args.cam_area_warmup_iters}")
     print(f"  총 {args.total_images}장 생성 예정 "
-          f"({num_batches} batches x {args.batch_size})")
+          f"({num_batches} global batches x {args.batch_size}); "
+          f"이 process는 batch [{batch_start}, {batch_end}) 처리")
 
     generator = AdaptiveEraseGenerator(args)
 
-    for batch_idx in range(num_batches):
+    for batch_idx in range(batch_start, batch_end):
         print(f"\n{'#' * 70}")
-        print(f"  [ADAPTIVE] Batch {batch_idx + 1} / {num_batches}")
+        print(f"  [ADAPTIVE] Global batch {batch_idx + 1} / {num_batches} "
+              f"(local {batch_idx - batch_start + 1} / {batch_end - batch_start})")
         print(f"{'#' * 70}")
         generator.optimize(batch_idx=batch_idx)
 

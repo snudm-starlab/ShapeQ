@@ -578,7 +578,12 @@ class ExperimentDesign:
                 "nEpochs<=4: generator pretraining만 수행하므로 DirectDataset 로딩을 건너뜁니다."
             )
             print("nEpochs<=4: generator pretraining only (DirectDataset skip)")
-        test_error, _, test5_error = self.trainer.test(epoch=-1)
+        if self.args.skip_initial_eval:
+            message = "skip initial validation"
+            print(message)
+            self.logger.info(message)
+        else:
+            test_error, _, test5_error = self.trainer.test(epoch=-1)
 
         try:
             for epoch in range(self.start_epoch, self.settings.num_epochs):
@@ -593,8 +598,14 @@ class ExperimentDesign:
 
                 self.freeze_model(self.model)
 
-                if epoch > 4:
-                # if (epoch > self.settings.num_epochs // 5) and (epoch % 5 == 0):
+                is_final_epoch = epoch == self.settings.num_epochs - 1
+                interval_eval = (
+                    self.args.eval_interval > 0
+                    and epoch > 4
+                    and (epoch - 4) % self.args.eval_interval == 0
+                )
+                should_eval = epoch > 4 and (is_final_epoch or interval_eval)
+                if should_eval:
                     test_error, _, test5_error = self.trainer.test(epoch=epoch)
                 else:
                     print(f"skip eval for epoch {epoch}")
@@ -670,9 +681,31 @@ def main():
                         help='Save generator analysis logs/visualizations during epoch < 4')
     parser.add_argument('--calib_centers', type=bool, default=False, metavar='calib_centers')
     parser.add_argument('--save_model', type=bool, default=False, metavar='save_model')
+    parser.add_argument(
+        '--proxy_qat', action='store_true',
+        help='Use a short QAT screening schedule; intended for ranking candidates only')
+    parser.add_argument(
+        '--proxy_epochs', type=int, default=15,
+        help='Total epochs in proxy mode, including the four generator warm-up epochs')
+    parser.add_argument(
+        '--train_iters', type=int, default=200,
+        help='Training updates per epoch (the original implementation uses 200)')
+    parser.add_argument(
+        '--eval_interval', type=int, default=None,
+        help='Validation interval after warm-up; 0 means final epoch only')
+    parser.add_argument(
+        '--skip_initial_eval', action='store_true',
+        help='Skip the validation pass before training')
     parser.add_argument("--local_rank", default=-1, type=int)
     parser.add_argument("--few_shot", default=False, type=bool)
     args = parser.parse_args()
+
+    if args.train_iters <= 0:
+        parser.error('--train_iters must be positive')
+    if args.proxy_epochs < 6:
+        parser.error('--proxy_epochs must be at least 6 so proxy QAT is evaluated')
+    if args.eval_interval is not None and args.eval_interval < 0:
+        parser.error('--eval_interval must be non-negative')
 
     if not args.selce:
         args.tau_selce = 0
@@ -687,6 +720,23 @@ def main():
 
     option = Option(args.conf_path)
     option.manual_seed = 1
+
+    if args.proxy_qat:
+        option.num_epochs = args.proxy_epochs
+        args.skip_initial_eval = True
+        if args.eval_interval is None:
+            args.eval_interval = 0
+    elif args.eval_interval is None:
+        args.eval_interval = 1
+
+    schedule_message = (
+        f"QAT schedule: mode={'proxy' if args.proxy_qat else 'full'}, "
+        f"epochs={option.num_epochs}, train_iters={args.train_iters}, "
+        f"eval_interval={args.eval_interval}, "
+        f"initial_eval={not args.skip_initial_eval}"
+    )
+    print(schedule_message)
+    logger.info(schedule_message)
 
     print(args)
     logger.info(args)

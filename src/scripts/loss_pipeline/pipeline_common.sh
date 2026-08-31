@@ -83,6 +83,33 @@ QAT_LAMBDA_PERT="${QAT_LAMBDA_PERT:-0.3}"
 QAT_D_ZERO="${QAT_D_ZERO:-8}"
 QAT_TAU_SELCE="${QAT_TAU_SELCE:-0.5}"
 
+# Candidate-screening mode.  It changes only the QAT runtime budget; the loss
+# recipe and input data stay identical.  Full QAT remains the default.
+PROXY_QAT="${PROXY_QAT:-0}"
+PROXY_EPOCHS="${PROXY_EPOCHS:-15}"
+PROXY_TRAIN_ITERS="${PROXY_TRAIN_ITERS:-200}"
+PROXY_EVAL_INTERVAL="${PROXY_EVAL_INTERVAL:-0}"
+QAT_RUNTIME_ARGS=()
+case "${PROXY_QAT}" in
+    0) ;;
+    1)
+        if (( PROXY_EPOCHS < 6 || PROXY_TRAIN_ITERS <= 0 || PROXY_EVAL_INTERVAL < 0 )); then
+            echo "[pipeline_common] proxy는 epochs>=6, train_iters>0, eval_interval>=0 이여야 합니다."
+            exit 2
+        fi
+        QAT_RUNTIME_ARGS=(
+            --proxy_qat
+            --proxy_epochs "${PROXY_EPOCHS}"
+            --train_iters "${PROXY_TRAIN_ITERS}"
+            --eval_interval "${PROXY_EVAL_INTERVAL}"
+        )
+        ;;
+    *)
+        echo "[pipeline_common] PROXY_QAT은 0 또는 1이어야 합니다."
+        exit 2
+        ;;
+esac
+
 # ---- 출력 루트 --------------------------------------------------------------
 PIPE_ROOT="${PIPE_ROOT:-./outputs/loss_pipeline/${MODEL}_${DATASET}_W${QW}A${QA}_seed${SEED}}"
 

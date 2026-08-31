@@ -46,7 +46,7 @@ from pytorchcv.model_provider import get_model as ptcv_get_model
 # Shape Shuffle Loss Helper
 # ==============================================================================
 
-def patch_shuffle(images, patch_size=4):
+def patch_shuffle(images, patch_size=4, generator=None):
     """
     Differentiable patch shuffle 함수.
     이미지를 non-overlapping 패치로 분할 후 무작위 셔플하여 재구성.
@@ -54,6 +54,7 @@ def patch_shuffle(images, patch_size=4):
     Args:
         images: (B, C, H, W) 텐서
         patch_size: 패치 크기 (기본값 4)
+        generator: optional RNG stream (main jitter와 독립적인 A/B 비교용)
     Returns:
         셔플된 이미지 (B, C, H, W)
     """
@@ -73,7 +74,8 @@ def patch_shuffle(images, patch_size=4):
     patches = patches.view(B, C, num_patches, patch_size, patch_size)
 
     # 패치 순서 셔플 (배치 내 동일한 셔플 순서 적용)
-    idx = torch.randperm(num_patches, device=images.device)
+    idx = torch.randperm(
+        num_patches, device=images.device, generator=generator)
     patches = patches[:, :, idx, :, :]
 
     # 다시 이미지로 재구성
@@ -264,6 +266,8 @@ class CoarseToFineGenerator:
         # erased-path jitter 전용 generator (seed 고정 시 _set_seed에서 생성).
         # None이면 전역 RNG 사용(기존 동작 유지).
         self._erase_jitter_gen = None
+        # Optional structural loss가 main-path jitter RNG를 바꾸지 않도록 분리.
+        self._shape_shuffle_gen = None
 
         # 출력 디렉토리 생성
         os.makedirs(args.output_dir, exist_ok=True)
@@ -761,7 +765,23 @@ class CoarseToFineGenerator:
         # erased-path 전용 generator도 결정적으로 초기화 (전역 RNG와 분리)
         self._erase_jitter_gen = torch.Generator(device=self.device)
         self._erase_jitter_gen.manual_seed(seed + 10007)  # 전역과 다른 stream
+        self._shape_shuffle_gen = torch.Generator(device=self.device)
+        self._shape_shuffle_gen.manual_seed(seed + 30011)
         print(f"  [Seed] 모든 RNG seed 고정: {seed} (cudnn.deterministic=True)")
+
+    def _create_labels(self, batch_idx):
+        """Create one batch of labels.
+
+        Subclasses may override this hook to provide a deterministic schedule.
+        The default preserves the original fixed-class/random behavior.
+        """
+        args = self.args
+        if args.target_class >= 0:
+            return torch.full(
+                (args.batch_size,), args.target_class,
+                dtype=torch.long, device=self.device)
+        return torch.randint(
+            0, args.num_classes, (args.batch_size,), device=self.device)
 
     def optimize(self, batch_idx=0):
         """
@@ -817,13 +837,9 @@ class CoarseToFineGenerator:
                     f"Stage 설정이 저장 당시와 다를 수 있습니다."
                 )
         else:
-            # Labels 초기화 (전 stage 공유)
-            if args.target_class >= 0:
-                labels = torch.full((args.batch_size,), args.target_class,
-                                    dtype=torch.long, device=self.device)
-            else:
-                labels = torch.randint(0, args.num_classes, (args.batch_size,),
-                                       device=self.device)
+            # Labels 초기화 (전 stage 공유). Subclass가 balanced schedule 등으로
+            # 교체할 수 있도록 hook을 통한다.
+            labels = self._create_labels(batch_idx)
 
             # 첫 stage의 latent 초기화 (항상 RGB 3ch)
             first_res = self.stages[0][0]
@@ -1021,12 +1037,7 @@ class CoarseToFineGenerator:
                             exist_ok=True)
 
         # Labels + 공유 초기 latent
-        if args.target_class >= 0:
-            labels = torch.full((args.batch_size,), args.target_class,
-                                dtype=torch.long, device=self.device)
-        else:
-            labels = torch.randint(0, args.num_classes, (args.batch_size,),
-                                   device=self.device)
+        labels = self._create_labels(batch_idx)
 
         first_res = self.stages[0][0]
         latent0 = torch.randn(args.batch_size, 3, first_res, first_res,

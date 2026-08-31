@@ -22,6 +22,8 @@
 #   2) a specific generation run:  GEN_RUN_DIR=devops/runs/gen_imagenet_... bash ...
 #   3) nothing -> picks the most recent devops/runs/gen_imagenet_*/ directory.
 # Other overrides: BITS=3 / CONF_BASE=... to change the base config.
+# Fast candidate screening (not a replacement for final QAT):
+#   PROXY_QAT=1 PROXY_EPOCHS=15 PROXY_TRAIN_ITERS=200 bash ...
 #
 # Outputs (under devops/runs/ft_imagenet_<model>_<ts>/):
 #   conf.hocon              - hocon with placeholders substituted
@@ -117,8 +119,33 @@ ALPHA="${ALPHA:-20}"
 LR_S="${LR_S:-}"
 EPOCHS="${EPOCHS:-}"
 
+# Proxy mode keeps the original four generator warm-up epochs, runs a short
+# QAT phase, skips the redundant initial validation, and validates once at the
+# end by default.  Full mode is unchanged when PROXY_QAT=0.
+PROXY_QAT="${PROXY_QAT:-0}"
+PROXY_EPOCHS="${PROXY_EPOCHS:-15}"
+PROXY_TRAIN_ITERS="${PROXY_TRAIN_ITERS:-200}"
+PROXY_EVAL_INTERVAL="${PROXY_EVAL_INTERVAL:-0}"
+case "${PROXY_QAT}" in
+  0) proxy_args=(); ft_mode="full" ;;
+  1)
+    if (( PROXY_EPOCHS < 6 || PROXY_TRAIN_ITERS <= 0 || PROXY_EVAL_INTERVAL < 0 )); then
+      echo "Invalid proxy schedule: epochs>=6, train_iters>0, eval_interval>=0 required." >&2
+      exit 2
+    fi
+    proxy_args=(
+      --proxy_qat
+      --proxy_epochs "${PROXY_EPOCHS}"
+      --train_iters "${PROXY_TRAIN_ITERS}"
+      --eval_interval "${PROXY_EVAL_INTERVAL}"
+    )
+    ft_mode="proxy"
+    ;;
+  *) echo "PROXY_QAT must be 0 or 1." >&2; exit 2 ;;
+esac
+
 RUN_TS_FT="${RUN_TS_FT:-$(date +%m_%d_%H_%M_%S)}"
-FT_OUT="${SCRIPT_DIR}/runs/ft_imagenet_${MODEL}_${RUN_TS_FT}"
+FT_OUT="${SCRIPT_DIR}/runs/ft_${ft_mode}_imagenet_${MODEL}_${RUN_TS_FT}"
 mkdir -p "${FT_OUT}"
 
 shopt -s nullglob
@@ -143,14 +170,21 @@ sed_args=(
 if [[ -n "${LR_S}" ]]; then
   sed_args+=( -e "s|^lr_S = .*|lr_S = ${LR_S}|" )
 fi
-if [[ -n "${EPOCHS}" ]]; then
+if [[ -n "${EPOCHS}" && "${PROXY_QAT}" == "0" ]]; then
   sed_args+=( -e "s|^nEpochs = .*|nEpochs = ${EPOCHS}|" )
+elif [[ -n "${EPOCHS}" ]]; then
+  echo "[ft] EPOCHS=${EPOCHS} ignored in proxy mode; use PROXY_EPOCHS instead."
 fi
 sed "${sed_args[@]}" "${CONF_BASE}" > "${CONF_OUT}"
 
 echo "[ft] model=${MODEL}  bits=${BITS}  conf=${CONF_OUT}"
 echo "[ft] base_conf=${CONF_BASE}"
 echo "[ft] lambda_ce=${LAMBDA_CE} lambda_cam=${LAMBDA_CAM} lambda_pert=${LAMBDA_PERT} d_zero=${D_ZERO} tau_selce=${TAU_SELCE}"
+if [[ "${PROXY_QAT}" == "1" ]]; then
+  echo "[ft] qat_mode=proxy epochs=${PROXY_EPOCHS} train_iters=${PROXY_TRAIN_ITERS} eval_interval=${PROXY_EVAL_INTERVAL}"
+else
+  echo "[ft] qat_mode=full (hocon schedule)"
+fi
 echo "[ft] data_path=${DATA_PATH}"
 echo "[ft] gen_run=${GEN_RUN_DIR}"
 echo "[ft] out=${FT_OUT}"
@@ -166,6 +200,7 @@ CUDA_VISIBLE_DEVICES="${GPU_ID}" torchrun --nproc_per_node "${NPROC_PER_NODE}" m
   --lambda_pert "${LAMBDA_PERT}" \
   --d_zero "${D_ZERO}" \
   --tau_selce "${TAU_SELCE}" \
+  "${proxy_args[@]}" \
   2>&1 | tee "${console_log}"
 status_code=${PIPESTATUS[0]}
 set -e

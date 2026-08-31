@@ -597,7 +597,10 @@ class Trainer:
         top5_error = utils.AverageMeter()
         fp_acc = utils.AverageMeter()
 
-        iters = 200
+        # Keep the original 200 updates/epoch by default.  Proxy runs may
+        # reduce the total epoch count without changing the per-epoch budget,
+        # or explicitly override this value for cheaper exploratory checks.
+        iters = self.args.train_iters
         self.update_lr(epoch)
 
         self.model.eval()

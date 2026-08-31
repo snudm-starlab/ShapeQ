@@ -27,8 +27,15 @@ DATASET="${DATASET:-imagenet}"
 TARGET_CLASS="${TARGET_CLASS:--1}"
 BATCH="${BATCH:-320}"
 TOTAL="${TOTAL:-640}"
+BALANCED_LABELS="${BALANCED_LABELS:-1}"
 SEED="${SEED:-0}"
 GPU="${GPU:-0}"
+STRUCTURAL_PRESET="${STRUCTURAL_PRESET:-0}"
+NO_SHAPE_CONTROL="${NO_SHAPE_CONTROL:-0}"
+BATCH_START="${BATCH_START:-0}"
+BATCH_END="${BATCH_END:-}"
+SHARD_ID="${SHARD_ID:-}"
+NUM_SHARDS="${NUM_SHARDS:-}"
 
 # multi-stage recipe (config_imagenet.env 기준)
 STAGES_RES="${STAGES_RES:-84,140,224}"
@@ -72,6 +79,15 @@ PATCH="${PATCH:-16}"                     # patch-shuffle 크기. 4=너무 잘아
 SHAPE_MIN_STAGE="${SHAPE_MIN_STAGE:-2}"
 SHAPE_WARMUP_ITERS="${SHAPE_WARMUP_ITERS:-500}"
 SHAPE_RAMP_ITERS="${SHAPE_RAMP_ITERS:-1000}"
+SHAPE_RAMP_ONCE="${SHAPE_RAMP_ONCE:-0}"
+SHAPE_LOSS_MODE="${SHAPE_LOSS_MODE:-legacy}"
+SHAPE_MARGIN="${SHAPE_MARGIN:-0.5}"
+SHAPE_START_CONF="${SHAPE_START_CONF:-0.3}"
+SHAPE_CAM_MASS="${SHAPE_CAM_MASS:-0.7}"
+SHAPE_CAM_MIN_PATCHES="${SHAPE_CAM_MIN_PATCHES:-3}"
+SHAPE_CAM_MAX_PATCHES="${SHAPE_CAM_MAX_PATCHES:-8}"
+SHAPE_LOWPASS_SIZE="${SHAPE_LOWPASS_SIZE:-56}"
+SHAPE_LOWPASS_SIZES="${SHAPE_LOWPASS_SIZES:-28,40,56}"
 
 # ---- Adaptive multi-erase 파라미터 ----
 L_ERASE="${L_ERASE:-0}"          # lambda_adv_erase
@@ -79,26 +95,177 @@ ERASE_RATIO="${ERASE_RATIO:-0.2}"   # round당 추가 마스킹 비율 (3 round 
 ERASE_K_MAX="${ERASE_K_MAX:-3}"
 ERASE_CONF_DROP="${ERASE_CONF_DROP:-0.6}"
 ERASE_CONF_ABS="${ERASE_CONF_ABS:-0.1}"
+ERASE_LOSS_MODE="${ERASE_LOSS_MODE:-ce}"
+ERASE_MARGIN="${ERASE_MARGIN:-1.0}"
 ERASE_START_CONF="${ERASE_START_CONF:-0.3}"   # 객체 형성 전 조기 erase 방지
 ERASE_MIN_STAGE="${ERASE_MIN_STAGE:-1}"       # stage0(coarse 84) 배제
 ERASE_EVERY="${ERASE_EVERY:-1}"               # 시각화용 매 iter (비용 크면 ↑)
 
-OUT="${OUT:-./outputs/adaptive_erase/${MODEL}_cls${TARGET_CLASS}_seed${SEED}}"
+# 근본 문제를 함께 다루는 재현 가능한 실험 preset:
+# (1) clean confidence가 생기면 stage0부터 spatial-arrangement hinge를 적용
+# (2) erase는 30% 누적 범위에서 target margin까지만 요구
+# (3) global contour/soft-CAM edge는 제외해 class-agnostic shortcut을 차단
+if [[ "${STRUCTURAL_PRESET}" == "1" ]]; then
+    L_EDGE=0
+    SOFT_CAM_EDGE=0
+    L_SHAPE=0.05
+    SHAPE_LOSS_MODE=target_margin
+    SHAPE_MARGIN=0.5
+    SHAPE_START_CONF=0.3
+    SHAPE_MIN_STAGE=0
+    SHAPE_WARMUP_ITERS=0
+    SHAPE_RAMP_ITERS=300
+    SHAPE_RAMP_ONCE=1
+    L_ERASE=0.05
+    ERASE_LOSS_MODE=target_margin
+    ERASE_MARGIN=1.0
+    ERASE_RATIO=0.15
+    ERASE_K_MAX=2
+    ERASE_MIN_STAGE=0
+    ERASE_EVERY=2
+    CAM_AREA_WARMUP_ITERS=100
+    CAM_AREA_RAMP_ITERS=400
+elif [[ "${STRUCTURAL_PRESET}" == "2" ]]; then
+    # preset 1은 기존 16x16 전체 shuffle A/B 재현용으로 보존한다.
+    # preset 2는 detached clean CAM이 선택한 56x56 macro-patch만
+    # 샘플별로 섞고, background는 그대로 둔 채 clean 대비 margin drop을 본다.
+    L_EDGE=0
+    SOFT_CAM_EDGE=0
+    L_SHAPE=0.05
+    PATCH=56
+    SHAPE_LOSS_MODE=cam_relative_margin
+    SHAPE_MARGIN=1.0
+    SHAPE_START_CONF=0.3
+    SHAPE_CAM_MASS=0.7
+    SHAPE_CAM_MIN_PATCHES=3
+    SHAPE_CAM_MAX_PATCHES=8
+    SHAPE_MIN_STAGE=0
+    SHAPE_WARMUP_ITERS=0
+    SHAPE_RAMP_ITERS=300
+    SHAPE_RAMP_ONCE=1
+    L_ERASE=0.05
+    ERASE_LOSS_MODE=target_margin
+    ERASE_MARGIN=1.0
+    ERASE_RATIO=0.15
+    ERASE_K_MAX=2
+    ERASE_MIN_STAGE=0
+    ERASE_EVERY=2
+    CAM_AREA_WARMUP_ITERS=100
+    CAM_AREA_RAMP_ITERS=400
+elif [[ "${STRUCTURAL_PRESET}" == "3" ]]; then
+    # preset 3: shuffle 대신 저해상도 view가 target을 직접 판별하도록 한다.
+    # Fine texture가 사라진 56x56 view에서 margin까지만 positive gradient를 준다.
+    L_EDGE=0
+    SOFT_CAM_EDGE=0
+    L_SHAPE=0.05
+    SHAPE_LOSS_MODE=lowpass_margin
+    SHAPE_MARGIN=1.0
+    SHAPE_START_CONF=0.3
+    SHAPE_LOWPASS_SIZE=56
+    SHAPE_MIN_STAGE=0
+    SHAPE_WARMUP_ITERS=0
+    SHAPE_RAMP_ITERS=300
+    SHAPE_RAMP_ONCE=1
+    L_ERASE=0.05
+    ERASE_LOSS_MODE=target_margin
+    ERASE_MARGIN=1.0
+    ERASE_RATIO=0.15
+    ERASE_K_MAX=2
+    ERASE_MIN_STAGE=0
+    ERASE_EVERY=2
+    CAM_AREA_WARMUP_ITERS=100
+    CAM_AREA_RAMP_ITERS=400
+elif [[ "${STRUCTURAL_PRESET}" == "4" ]]; then
+    # preset 4: 28 -> 40 -> 56 low-pass view를 iteration마다 순환한다.
+    # 고정 해상도 하나에만 맞춘 coarse shortcut을 줄이면서 forward 수는
+    # preset 3과 동일하게 유지한다.
+    L_EDGE=0
+    SOFT_CAM_EDGE=0
+    L_SHAPE=0.05
+    SHAPE_LOSS_MODE=multiscale_lowpass_margin
+    SHAPE_MARGIN=1.0
+    SHAPE_START_CONF=0.3
+    SHAPE_LOWPASS_SIZES=28,40,56
+    SHAPE_MIN_STAGE=0
+    SHAPE_WARMUP_ITERS=0
+    SHAPE_RAMP_ITERS=300
+    SHAPE_RAMP_ONCE=1
+    L_ERASE=0.05
+    ERASE_LOSS_MODE=target_margin
+    ERASE_MARGIN=1.0
+    ERASE_RATIO=0.15
+    ERASE_K_MAX=2
+    ERASE_MIN_STAGE=0
+    ERASE_EVERY=2
+    CAM_AREA_WARMUP_ITERS=100
+    CAM_AREA_RAMP_ITERS=400
+fi
+
+# Exact no-shape control: preset이 설정한 다른 값은 건드리지 않고 shape
+# branch만 끈다. preset block 뒤에서 적용해야 preset 3의 L_SHAPE=0.05를
+# 확실히 override할 수 있다. stage_update는 lambda_shape==0이면 low-pass
+# forward 자체를 실행하지 않는다.
+if [[ "${NO_SHAPE_CONTROL}" == "1" ]]; then
+    L_SHAPE=0
+elif [[ "${NO_SHAPE_CONTROL}" != "0" ]]; then
+    echo "NO_SHAPE_CONTROL은 0 또는 1이어야 합니다." >&2
+    exit 2
+fi
+
+# 분산 생성에서도 TOTAL은 global 총량으로 유지하고 batch 구간만 나눈다.
+# server별로 TOTAL을 줄이면 서로 다른 label schedule이 생겨 전체 균형이 깨진다.
+if [[ -n "${SHARD_ID}" || -n "${NUM_SHARDS}" ]]; then
+    [[ -n "${SHARD_ID}" && -n "${NUM_SHARDS}" ]] || {
+        echo "SHARD_ID와 NUM_SHARDS는 함께 지정해야 합니다." >&2
+        exit 2
+    }
+    (( NUM_SHARDS > 0 && SHARD_ID >= 0 && SHARD_ID < NUM_SHARDS )) || {
+        echo "0 <= SHARD_ID < NUM_SHARDS 조건이 필요합니다." >&2
+        exit 2
+    }
+    NUM_BATCHES=$(( (TOTAL + BATCH - 1) / BATCH ))
+    SHARD_BASE=$(( NUM_BATCHES / NUM_SHARDS ))
+    SHARD_REMAINDER=$(( NUM_BATCHES % NUM_SHARDS ))
+    if (( SHARD_ID < SHARD_REMAINDER )); then
+        BATCH_START=$(( SHARD_ID * (SHARD_BASE + 1) ))
+        BATCH_END=$(( BATCH_START + SHARD_BASE + 1 ))
+    else
+        BATCH_START=$(( SHARD_REMAINDER * (SHARD_BASE + 1) + (SHARD_ID - SHARD_REMAINDER) * SHARD_BASE ))
+        BATCH_END=$(( BATCH_START + SHARD_BASE ))
+    fi
+    CONTROL_SUFFIX=""
+    [[ "${NO_SHAPE_CONTROL}" == "1" ]] && CONTROL_SUFFIX="_noshape"
+    DEFAULT_OUT="./outputs/adaptive_erase/${MODEL}_cls${TARGET_CLASS}_seed${SEED}${CONTROL_SUFFIX}_shard${SHARD_ID}of${NUM_SHARDS}"
+else
+    CONTROL_SUFFIX=""
+    [[ "${NO_SHAPE_CONTROL}" == "1" ]] && CONTROL_SUFFIX="_noshape"
+    DEFAULT_OUT="./outputs/adaptive_erase/${MODEL}_cls${TARGET_CLASS}_seed${SEED}${CONTROL_SUFFIX}"
+fi
+OUT="${OUT:-${DEFAULT_OUT}}"
 
 echo "=============================================================="
 echo "  Adaptive multi-erase 생성 실험"
+echo "  structural_preset=${STRUCTURAL_PRESET}"
+echo "  no_shape_control=${NO_SHAPE_CONTROL} (1이면 preset의 shape branch만 비활성화)"
 echo "  stages=${STAGES_RES} iters=${STAGES_ITERS}  class=${TARGET_CLASS}"
+echo "  batch=${BATCH} total=${TOTAL} balanced_labels=${BALANCED_LABELS}"
+echo "  global_batch_range=[${BATCH_START},${BATCH_END:-auto}) shard=${SHARD_ID:-none}/${NUM_SHARDS:-none}"
 echo "  lr=${LR} bn_patience=${BN_PATIENCE}"
 echo "  shape=${L_SHAPE} patch=${PATCH} cam=${L_CAM}/H[${E_CAM_MIN},${E_CAM}] cam_compact=${L_CAM_COMPACT} tv=${L_TV}"
 echo "  edge=${L_EDGE} mode=${EDGE_MODE} dir/iso/ms=${EDGE_DIRECTION_W}/${EDGE_ISOLATION_W}/${EDGE_MULTISCALE_W} legacy_entropy_target=${E_EDGE}"
 echo "  soft_cam_edge=${SOFT_CAM_EDGE} threshold/temp/dilate/ema=${SOFT_CAM_THRESHOLD}/${SOFT_CAM_TEMPERATURE}/${SOFT_CAM_DILATION}/${SOFT_CAM_EMA}"
 echo "  edge_bg_weight=${EDGE_BG_WEIGHT} max_ratio=${EDGE_BG_MAX_RATIO} (0=metric-only)"
 echo "  shape_min_stage=${SHAPE_MIN_STAGE} warmup=${SHAPE_WARMUP_ITERS} ramp=${SHAPE_RAMP_ITERS}"
+echo "  shape_loss=${SHAPE_LOSS_MODE} margin=${SHAPE_MARGIN} start_conf=${SHAPE_START_CONF} ramp_once=${SHAPE_RAMP_ONCE}"
+echo "  shape_cam_foreground=mass${SHAPE_CAM_MASS} patches=[${SHAPE_CAM_MIN_PATCHES},${SHAPE_CAM_MAX_PATCHES}]"
+echo "  shape_lowpass_size=${SHAPE_LOWPASS_SIZE}"
+echo "  shape_lowpass_sizes=${SHAPE_LOWPASS_SIZES}"
 echo "  cam_entropy_min_stage=${CAM_ENTROPY_MIN_STAGE} warmup=${CAM_ENTROPY_WARMUP_ITERS} ramp=${CAM_ENTROPY_RAMP_ITERS}"
 echo "  cam_area=${L_CAM_AREA}/A[${CAM_AREA_MIN},${CAM_AREA_MAX}] threshold=${CAM_AREA_THRESHOLD} temperature=${CAM_AREA_TEMPERATURE}"
 echo "  cam_area_min_stage=${CAM_AREA_MIN_STAGE} warmup=${CAM_AREA_WARMUP_ITERS} ramp=${CAM_AREA_RAMP_ITERS} ramp_once=1"
 echo "  cam_anchor_grid=${USE_CAM_ANCHOR_GRID} anchors=[1/3,1/2,2/3]^2 nearest-clean-centroid"
 echo "  k_max=${ERASE_K_MAX} conf_drop=${ERASE_CONF_DROP} conf_abs=${ERASE_CONF_ABS}"
+echo "  erase_loss=${ERASE_LOSS_MODE} margin=${ERASE_MARGIN}"
 echo "  start_conf=${ERASE_START_CONF} min_stage=${ERASE_MIN_STAGE} every=${ERASE_EVERY}"
 echo "  out=${OUT}"
 echo "=============================================================="
@@ -113,9 +280,26 @@ if [[ "${SOFT_CAM_EDGE}" == "1" ]]; then
     SOFT_CAM_ARGS+=(--use_soft_cam_edge)
 fi
 
+BALANCED_LABEL_ARGS=()
+if [[ "${BALANCED_LABELS}" == "1" && "${TARGET_CLASS}" == "-1" ]]; then
+    BALANCED_LABEL_ARGS+=(--balanced_labels)
+fi
+
+BATCH_RANGE_ARGS=(--batch_start "${BATCH_START}")
+if [[ -n "${BATCH_END}" ]]; then
+    BATCH_RANGE_ARGS+=(--batch_end "${BATCH_END}")
+fi
+
+SHAPE_RAMP_ARGS=()
+if [[ "${SHAPE_RAMP_ONCE}" == "1" ]]; then
+    SHAPE_RAMP_ARGS+=(--shape_ramp_once)
+fi
+
 CUDA_VISIBLE_DEVICES="${GPU}" python -u shapeq_adaptive_erase.py \
     --model_name "${MODEL}" --dataset "${DATASET}" \
     --target_class "${TARGET_CLASS}" \
+    ${BALANCED_LABEL_ARGS[@]+"${BALANCED_LABEL_ARGS[@]}"} \
+    "${BATCH_RANGE_ARGS[@]}" \
     --batch_size "${BATCH}" --total_images "${TOTAL}" \
     --seed "${SEED}" --lr "${LR}" \
     --bn_patience "${BN_PATIENCE}" \
@@ -127,7 +311,7 @@ CUDA_VISIBLE_DEVICES="${GPU}" python -u shapeq_adaptive_erase.py \
     --edge_direction_weight "${EDGE_DIRECTION_W}" \
     --edge_isolation_weight "${EDGE_ISOLATION_W}" \
     --edge_multiscale_weight "${EDGE_MULTISCALE_W}" \
-    "${SOFT_CAM_ARGS[@]}" \
+    ${SOFT_CAM_ARGS[@]+"${SOFT_CAM_ARGS[@]}"} \
     --soft_cam_threshold "${SOFT_CAM_THRESHOLD}" \
     --soft_cam_temperature "${SOFT_CAM_TEMPERATURE}" \
     --soft_cam_dilation "${SOFT_CAM_DILATION}" \
@@ -145,17 +329,28 @@ CUDA_VISIBLE_DEVICES="${GPU}" python -u shapeq_adaptive_erase.py \
     --cam_area_min_stage "${CAM_AREA_MIN_STAGE}" \
     --cam_area_warmup_iters "${CAM_AREA_WARMUP_ITERS}" \
     --cam_area_ramp_iters "${CAM_AREA_RAMP_ITERS}" \
-    "${CAM_ANCHOR_ARGS[@]}" \
+    ${CAM_ANCHOR_ARGS[@]+"${CAM_ANCHOR_ARGS[@]}"} \
     --lambda_cam_compact "${L_CAM_COMPACT}" --patch_size "${PATCH}" \
     --shape_min_stage "${SHAPE_MIN_STAGE}" \
     --shape_warmup_iters "${SHAPE_WARMUP_ITERS}" \
     --shape_ramp_iters "${SHAPE_RAMP_ITERS}" \
+    ${SHAPE_RAMP_ARGS[@]+"${SHAPE_RAMP_ARGS[@]}"} \
+    --shape_loss_mode "${SHAPE_LOSS_MODE}" \
+    --shape_margin "${SHAPE_MARGIN}" \
+    --shape_start_conf "${SHAPE_START_CONF}" \
+    --shape_cam_mass_fraction "${SHAPE_CAM_MASS}" \
+    --shape_cam_min_patches "${SHAPE_CAM_MIN_PATCHES}" \
+    --shape_cam_max_patches "${SHAPE_CAM_MAX_PATCHES}" \
+    --shape_lowpass_size "${SHAPE_LOWPASS_SIZE}" \
+    --shape_lowpass_sizes "${SHAPE_LOWPASS_SIZES}" \
     --cam_target_entropy "${E_CAM}" --edge_target_entropy "${E_EDGE}" \
     --use_shape_shuffle \
     --use_cam_erasing --lambda_adv_erase "${L_ERASE}" --cam_erase_ratio "${ERASE_RATIO}" \
     --erase_k_max "${ERASE_K_MAX}" \
     --erase_conf_drop "${ERASE_CONF_DROP}" \
     --erase_conf_abs "${ERASE_CONF_ABS}" \
+    --erase_loss_mode "${ERASE_LOSS_MODE}" \
+    --erase_margin "${ERASE_MARGIN}" \
     --erase_start_conf "${ERASE_START_CONF}" \
     --erase_min_stage "${ERASE_MIN_STAGE}" \
     --erase_every "${ERASE_EVERY}" \
@@ -166,5 +361,7 @@ echo ""
 echo "완료. 확인:"
 echo "  - 로그의 'AdvErase(...,hist=0:n0,1:n1,...)'로 샘플별 round 분포 확인"
 echo "  - ${OUT}/stageX_.../cam/ (camoverlay=erase전, erased_camoverlay=erase후, mask)"
+echo "  - cam/shape_foreground_iter*.png와 shape_shuffle_iter*.png로 선택/이동 영역 확인"
+echo "  - cam/shape_lowpass_iter*.png로 저해상도 structural view 확인"
 echo "  - cam/softcam_union_iter*.png와 로그 softA/bgR/bgL로 soft CAM 확인"
 echo "  - loss_history_batch0000.txt 의 erase_rounds_* / erase_round_hist 컬럼"

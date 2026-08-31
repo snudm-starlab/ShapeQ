@@ -93,6 +93,9 @@ write_hocon "${HOCON}" "${GDP}" "${GLP}"
 # [4] Stage2 QAT  (단일 GPU, 고유 포트)
 # ---------------------------------------------------------------------------
 echo ">>> [4/4] QAT 시작 ($(date '+%F %T'))"
+if [ "${PROXY_QAT}" = "1" ]; then
+    echo ">>> proxy: epochs=${PROXY_EPOCHS}, train_iters=${PROXY_TRAIN_ITERS}, eval_interval=${PROXY_EVAL_INTERVAL}"
+fi
 torchrun --nproc_per_node 1 --master_port "${MASTER_PORT}" \
     main_direct.py \
     --conf_path "${HOCON}" \
@@ -100,7 +103,8 @@ torchrun --nproc_per_node 1 --master_port "${MASTER_PORT}" \
     --lambda_cam "${QAT_LAMBDA_CAM}" \
     --lambda_pert "${QAT_LAMBDA_PERT}" \
     --d_zero "${QAT_D_ZERO}" \
-    --tau_selce "${QAT_TAU_SELCE}"
+    --tau_selce "${QAT_TAU_SELCE}" \
+    "${QAT_RUNTIME_ARGS[@]}"
 
 echo ">>> [${SETTING}] 완료 ($(date '+%F %T'))"
 echo ">>> 정확도: log/${MODEL}_${DATASET}/ 아래 train_test.log 및 이 로그의 'Top1 Accuracy' 참조"
