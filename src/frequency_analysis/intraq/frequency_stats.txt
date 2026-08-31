@@ -1,2 +1,0 @@
-Method	LF_Ratio	DC_Power	HF_LF_Ratio
-intraq	0.279099	7.481872e-02	0.860988

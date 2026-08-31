@@ -1,19 +1,7 @@
-"""
-Adaptive Multi-Erase 실험용 생성기 (원본 엔진 비침습 확장).
+"""ShapeQ ImageNet synthetic-data generator.
 
-CoarseToFineGenerator 를 상속해 confidence-gated cascade와 실험 기능을 추가한다.
-부모 파일에는 기본 동작을 보존하는 label 생성 hook만 추가했으며, balanced label
-schedule은 이 subclass에서 명시적으로 켰을 때만 사용한다.
-
-  - 원본 wrapper (shapeq_coarse2fine_multistage.py): 단일 erase (검증된 기존 동작)
-  - 이 파일:                                          adaptive cascade erase
-  => A/B = "원본 wrapper vs 이 파일" 을 같은 --seed 로 실행해 비교.
-
-대부분의 로직(stage, seed, viz, save_cam_vis, save_erased_cam 등)은 부모 클래스 것을
-그대로 상속한다. stage_update에서 adaptive erase와 shape scheduling을 적용하고,
-CAM에는 entropy band 또는 soft-area band를 선택적으로 적용한다.
-
-인자: multistage wrapper 의 parse_args 를 재사용하고, adaptive 전용 인자만 추가한다.
+CoarseToFineGenerator에 adaptive erase, CAM 제약, controlled local-shape
+objective를 추가한다. 공통 생성 인자는 shapeq_generator_config에서 가져온다.
 
 사용 예:
     python shapeq_adaptive_erase.py \
@@ -38,7 +26,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torchvision.utils import save_image
 
-from shapeq_coarse2fine_advanced4 import CoarseToFineGenerator, patch_shuffle
+from shapeq_generator_core import CoarseToFineGenerator, patch_shuffle
 
 
 class AdaptiveEraseGenerator(CoarseToFineGenerator):
@@ -105,10 +93,17 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
         self._last_shape_foreground_mask = None
         self._last_shape_lowpass_image = None
         self._last_shape_lowpass_size = 0
+        self._last_shape_positive_margin = 0.0
+        self._last_shape_negative_margin = 0.0
+        self._last_shape_positive_satisfied_ratio = 0.0
+        self._last_shape_negative_satisfied_ratio = 0.0
+        self._last_shape_transform = 'none'
         self._last_erase_margin = 0.0
         self._last_erase_satisfied_ratio = 0.0
+        self._blob_background_gen = None
         self._reset_cam_anchor_state()
         self._reset_soft_cam_state()
+        self._reset_blob_foreground_state()
 
     def _reset_cam_anchor_state(self):
         """배치마다 nearest-anchor 선택 상태를 초기화한다."""
@@ -125,7 +120,14 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
         # anchor가 다음 batch에 재사용되지 않도록 명시적으로 초기화한다.
         self._reset_cam_anchor_state()
         self._reset_soft_cam_state()
+        self._reset_blob_foreground_state()
         return super().optimize(batch_idx=batch_idx)
+
+    def _set_seed(self, seed):
+        """Blob background RNG를 main jitter/erase RNG와 분리한다."""
+        super()._set_seed(seed)
+        self._blob_background_gen = torch.Generator(device=self.device)
+        self._blob_background_gen.manual_seed(seed + 50021)
 
     def _create_labels(self, batch_idx):
         """Return a deterministic, globally balanced label batch when enabled."""
@@ -178,6 +180,227 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
         self._last_soft_cam_area = 0.0
         self._last_edge_background_ratio = 0.0
         self._last_edge_background_loss = 0.0
+
+    def _reset_blob_foreground_state(self):
+        """배치마다 Stage-0 CAM에서 다시 foreground 후보를 고정한다."""
+        self._foreground_blob_mask = None
+        self._foreground_blob_lock_stage = None
+        self._last_blob_class_view = None
+        self._last_blob_area = 0.0
+        self._last_blob_grad_inside = 0.0
+        self._last_blob_grad_outside = 0.0
+        self._last_blob_grad_ratio = 0.0
+
+    def _blob_foreground_active(self):
+        return (bool(getattr(self.args, 'use_blob_foreground', False))
+                and self._foreground_blob_mask is not None)
+
+    def _connected_blob_component(self, cam_normalized):
+        """Anchor에 가까운 CAM 활성점과 연결된 component 하나만 반환한다.
+
+        CAM은 7x7 정도로 작고 mask는 detach해서 사용하므로, 반복적인 3x3
+        dilation으로 connected component를 구해도 최적화 graph/비용에 거의
+        영향을 주지 않는다.
+        """
+        batch, height, width = cam_normalized.shape
+        threshold = float(getattr(self.args, 'blob_threshold', 0.35))
+        support = cam_normalized >= threshold
+        has_support = support.flatten(1).any(dim=1)
+        peak_index = cam_normalized.flatten(1).argmax(dim=1)
+
+        if (self._cam_anchor_targets is not None
+                and self._cam_anchor_targets.shape[0] == batch):
+            coords_y = torch.linspace(
+                0, 1, height, device=cam_normalized.device,
+                dtype=cam_normalized.dtype).view(1, height, 1)
+            coords_x = torch.linspace(
+                0, 1, width, device=cam_normalized.device,
+                dtype=cam_normalized.dtype).view(1, 1, width)
+            anchor_x = self._cam_anchor_targets[:, 0].view(-1, 1, 1)
+            anchor_y = self._cam_anchor_targets[:, 1].view(-1, 1, 1)
+            distance = (coords_x - anchor_x).pow(2) + (coords_y - anchor_y).pow(2)
+            distance = distance.masked_fill(~support, float('inf'))
+            anchor_seed = distance.flatten(1).argmin(dim=1)
+            fallback_distance = (
+                (coords_x - anchor_x).pow(2)
+                + (coords_y - anchor_y).pow(2))
+            fallback_seed = fallback_distance.flatten(1).argmin(dim=1)
+            seed_index = torch.where(
+                has_support, anchor_seed, fallback_seed)
+        else:
+            center_index = torch.full_like(
+                peak_index, (height // 2) * width + width // 2)
+            seed_index = torch.where(has_support, peak_index, center_index)
+
+        component = torch.zeros_like(support)
+        component.flatten(1).scatter_(1, seed_index.unsqueeze(1), True)
+        component = torch.where(
+            has_support.view(batch, 1, 1), component & support, component)
+        for _ in range(height * width):
+            expanded = F.max_pool2d(
+                component.float().unsqueeze(1),
+                kernel_size=3, stride=1, padding=1,
+            ).squeeze(1).bool()
+            next_component = torch.where(
+                has_support.view(batch, 1, 1),
+                expanded & support, component)
+            if torch.equal(next_component, component):
+                break
+            component = next_component
+        return component
+
+    def _cam_to_fixed_blob_mask(self, cam, image_size):
+        """CAM 한 component를 image 좌표의 고정 soft mask로 변환한다."""
+        batch = cam.shape[0]
+        flat = cam.detach().clamp_min(0).flatten(1)
+        peak = flat.max(dim=1, keepdim=True).values
+        cam_normalized = (flat / (peak + 1e-8)).view_as(cam)
+        component = self._connected_blob_component(cam_normalized)
+
+        temperature = float(getattr(self.args, 'blob_temperature', 0.10))
+        threshold = float(getattr(self.args, 'blob_threshold', 0.35))
+        soft = torch.sigmoid(
+            (cam_normalized - threshold) / temperature)
+        soft = soft * component.to(soft.dtype)
+        # CAM이 전부 0인 드문 샘플은 anchor/중앙의 한 cell을 fallback
+        # candidate로 사용한다. mask 전체가 0이 되어 class view가 사라지는
+        # 실패보다 보수적인 fallback이다.
+        invalid = (peak.squeeze(1) <= 1e-8).view(batch, 1, 1)
+        soft = torch.where(invalid, component.to(soft.dtype), soft)
+        soft = F.interpolate(
+            soft.unsqueeze(1), size=image_size,
+            mode='bilinear', align_corners=False)
+
+        dilation = int(getattr(self.args, 'blob_dilation', 15))
+        if dilation > 1:
+            if dilation % 2 == 0:
+                dilation += 1
+            soft = F.max_pool2d(
+                soft, kernel_size=dilation, stride=1,
+                padding=dilation // 2)
+        return soft.clamp(0.0, 1.0).detach()
+
+    def _make_blob_background(self, images):
+        """고정 경계가 shortcut이 되지 않도록 매번 저주파 배경을 만든다."""
+        batch, channels, height, width = images.shape
+        grid = int(getattr(self.args, 'blob_background_grid', 7))
+        amplitude = float(getattr(
+            self.args, 'blob_background_amplitude', 0.10))
+        noise = torch.rand(
+            batch, channels, grid, grid,
+            device=images.device, dtype=images.dtype,
+            generator=self._blob_background_gen,
+        ).mul_(2.0).sub_(1.0)
+        noise = noise - noise.mean(dim=(2, 3), keepdim=True)
+        noise = F.interpolate(
+            noise, size=(height, width),
+            mode='bilinear', align_corners=False)
+        if self.args.no_input_normalize:
+            background = amplitude * float(self.args.tanh_scale) * noise
+        else:
+            # normalized value 0은 dataset mean 색상이다. amplitude는 [0,1]
+            # pixel 공간 기준이며, std로 나눠 teacher input scale로 변환한다.
+            background = amplitude * noise / self.norm_std.to(
+                device=images.device, dtype=images.dtype)
+        return background.detach()
+
+    def _make_blob_foreground_view(self, images, record=False):
+        """Blob 내부만 원본을 보이고 외부는 매번 바뀌는 중립 배경으로 교체."""
+        if not self._blob_foreground_active():
+            return images
+        mask = self._foreground_blob_mask.to(
+            device=images.device, dtype=images.dtype)
+        if mask.shape[-2:] != images.shape[-2:]:
+            mask = F.interpolate(
+                mask, size=images.shape[-2:],
+                mode='bilinear', align_corners=False)
+        background = self._make_blob_background(images)
+        foreground_view = mask * images + (1.0 - mask) * background
+        if record:
+            self._last_blob_class_view = foreground_view.detach()
+        return foreground_view
+
+    def _final_image_for_save(self, latent):
+        """QAT에 들어갈 최종 PNG도 optimization의 class view와 일치시킨다."""
+        image = self._latent_to_image(latent)
+        if self._blob_foreground_active():
+            return self._make_blob_foreground_view(image, record=True)
+        return image
+
+    def _lock_foreground_blob(self, latent, labels, stage_idx, resolution):
+        """현재 clean CAM에서 foreground가 될 후보 영역을 한 번만 고정한다."""
+        if (not getattr(self.args, 'use_blob_foreground', False)
+                or self._foreground_blob_mask is not None):
+            return
+        image = self._latent_to_image(latent).detach()
+        previous_bn_enabled = self.bn_matcher.enabled
+        self.bn_matcher.enabled = False
+        try:
+            with torch.no_grad():
+                _ = self.teacher_model(image)
+                cam = self._get_cam_heatmap(labels)
+                mask = self._cam_to_fixed_blob_mask(
+                    cam, image.shape[-2:])
+        finally:
+            self.bn_matcher.enabled = previous_bn_enabled
+
+        self._foreground_blob_mask = mask
+        self._foreground_blob_lock_stage = stage_idx
+        self._last_blob_area = mask.mean().item()
+        with torch.no_grad():
+            locked_view = self._make_blob_foreground_view(image, record=True)
+
+        cam_dir = os.path.join(
+            self.args.output_dir,
+            f'stage{stage_idx}_{resolution}x{resolution}', 'cam')
+        os.makedirs(cam_dir, exist_ok=True)
+        mask_vis = mask.detach().cpu().expand(-1, 3, -1, -1)
+        save_image(
+            mask_vis,
+            os.path.join(cam_dir, 'blob_mask_locked.png'),
+            nrow=8, padding=2)
+        save_image(
+            self._normalize_for_save(locked_view),
+            os.path.join(cam_dir, 'blob_view_locked.png'),
+            nrow=8, padding=2)
+        print(
+            f"  [Blob Foreground] stage {stage_idx} 종료 CAM component 고정: "
+            f"soft_area={self._last_blob_area:.3f}, "
+            f"outside_grad_scale={float(getattr(self.args, 'blob_outside_grad_scale', 0.1)):.3f}")
+
+    def _on_stage_end(self, latent, labels, stage_idx, resolution):
+        lock_stage = int(getattr(self.args, 'blob_lock_stage', 0))
+        if stage_idx == lock_stage:
+            self._lock_foreground_blob(
+                latent, labels, stage_idx=stage_idx, resolution=resolution)
+
+    def _gate_blob_latent_gradient(self, latent):
+        """모든 loss의 spatial gradient를 blob 내부 1, 외부 scale로 제한한다."""
+        self._last_blob_grad_inside = 0.0
+        self._last_blob_grad_outside = 0.0
+        self._last_blob_grad_ratio = 0.0
+        if latent.grad is None or not self._blob_foreground_active():
+            return
+
+        mask = F.interpolate(
+            self._foreground_blob_mask.to(
+                device=latent.device, dtype=latent.dtype),
+            size=latent.shape[-2:], mode='bilinear', align_corners=False)
+        outside_scale = float(getattr(
+            self.args, 'blob_outside_grad_scale', 0.10))
+        gate = mask + outside_scale * (1.0 - mask)
+        latent.grad.mul_(gate)
+
+        with torch.no_grad():
+            grad_abs = latent.grad.abs().mean(dim=1, keepdim=True)
+            inside = (grad_abs * mask).sum() / (mask.sum() + 1e-8)
+            outside_weight = 1.0 - mask
+            outside = ((grad_abs * outside_weight).sum()
+                       / (outside_weight.sum() + 1e-8))
+            self._last_blob_grad_inside = inside.item()
+            self._last_blob_grad_outside = outside.item()
+            self._last_blob_grad_ratio = (
+                inside / (outside + 1e-12)).item()
 
     def _cam_foreground_patch_shuffle(self, images, cam):
         """CAM foreground와 겹치는 macro patch만 샘플별로 재배치한다.
@@ -289,6 +512,107 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
         )
         return target - strongest_other
 
+    def _bilateral_shape_view(self, images):
+        """Texture를 줄이고 contour를 보존하는 differentiable bilateral view.
+
+        입력을 ImageNet-normalized 공간에서 [0, 1] pixel 공간으로 되돌린 뒤
+        bilateral filtering한다. Range weight는 detach하여 filter weight 자체를
+        조작하는 우회를 막고, weighted RGB average 경로로만 gradient를 전달한다.
+        """
+        kernel_size = int(getattr(
+            self.args, 'shape_bilateral_kernel_size', 5))
+        radius = kernel_size // 2
+        sigma_color = float(getattr(
+            self.args, 'shape_bilateral_sigma_color', 170.0 / 255.0))
+        sigma_space = float(getattr(
+            self.args, 'shape_bilateral_sigma_space', 75.0))
+
+        pixels = (images * self.norm_std + self.norm_mean).clamp(0.0, 1.0)
+        guide = pixels.detach()
+        padded_pixels = F.pad(
+            pixels, (radius, radius, radius, radius), mode='reflect')
+        padded_guide = F.pad(
+            guide, (radius, radius, radius, radius), mode='reflect')
+
+        numerator = torch.zeros_like(pixels)
+        denominator = torch.zeros_like(pixels[:, :1])
+        height, width = pixels.shape[-2:]
+        color_denom = 2.0 * sigma_color * sigma_color
+        space_denom = 2.0 * sigma_space * sigma_space
+        for dy in range(-radius, radius + 1):
+            for dx in range(-radius, radius + 1):
+                y0 = radius + dy
+                x0 = radius + dx
+                neighbor = padded_pixels[
+                    :, :, y0:y0 + height, x0:x0 + width]
+                guide_neighbor = padded_guide[
+                    :, :, y0:y0 + height, x0:x0 + width]
+                color_distance = (
+                    (guide_neighbor - guide).pow(2).sum(dim=1, keepdim=True))
+                spatial_weight = math.exp(
+                    -(dx * dx + dy * dy) / space_denom)
+                weight = (
+                    torch.exp(-color_distance / color_denom)
+                    * spatial_weight).detach()
+                numerator = numerator + neighbor * weight
+                denominator = denominator + weight
+
+        filtered = numerator / denominator.clamp_min(1e-8)
+        return (filtered - self.norm_mean) / self.norm_std
+
+    def _grid_local_shape_suppression(self, images, transform):
+        """grid=6 patch shuffle/rotation으로 local spatial structure를 깬다."""
+        grid_size = int(getattr(self.args, 'shape_grid_size', 6))
+        batch, channels, height, width = images.shape
+        square_size = max(height, width)
+        square_size = int(math.ceil(square_size / grid_size) * grid_size)
+        if (height, width) != (square_size, square_size):
+            work = F.interpolate(
+                images, size=(square_size, square_size), mode='bilinear',
+                align_corners=False)
+        else:
+            work = images
+
+        patch_size = square_size // grid_size
+        patches = work.view(
+            batch, channels, grid_size, patch_size, grid_size, patch_size)
+        patches = patches.permute(0, 1, 2, 4, 3, 5).contiguous()
+        patches = patches.view(
+            batch, channels, grid_size * grid_size, patch_size, patch_size)
+
+        if transform == 'shuffle':
+            random_scores = torch.rand(
+                batch, grid_size * grid_size, device=images.device,
+                generator=self._shape_shuffle_gen)
+            permutation = random_scores.argsort(dim=1)
+            gather_index = permutation[:, None, :, None, None].expand(
+                -1, channels, -1, patch_size, patch_size)
+            patches = torch.gather(patches, dim=2, index=gather_index)
+        elif transform == 'rotation':
+            rotations = torch.randint(
+                0, 4, (batch, grid_size * grid_size), device=images.device,
+                generator=self._shape_shuffle_gen)
+            rotated = patches
+            for quarter_turns in (1, 2, 3):
+                candidate = torch.rot90(
+                    patches, k=quarter_turns, dims=(-2, -1))
+                mask = (rotations == quarter_turns)[:, None, :, None, None]
+                rotated = torch.where(mask, candidate, rotated)
+            patches = rotated
+        else:
+            raise ValueError(f'Unknown local-shape transform: {transform}')
+
+        suppressed = patches.view(
+            batch, channels, grid_size, grid_size, patch_size, patch_size)
+        suppressed = suppressed.permute(0, 1, 2, 4, 3, 5).contiguous()
+        suppressed = suppressed.view(
+            batch, channels, square_size, square_size)
+        if suppressed.shape[-2:] != (height, width):
+            suppressed = F.interpolate(
+                suppressed, size=(height, width), mode='bilinear',
+                align_corners=False)
+        return suppressed
+
     def _cam_to_soft_image_mask(self, cam, image_size):
         """ReLU CAM을 differentiable threshold 기반 soft image mask로 변환.
 
@@ -383,10 +707,13 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
         if self._last_shape_shuffled_image is not None:
             shuffled_vis = self._normalize_for_save(
                 self._last_shape_shuffled_image)
+            suppressed_name = (
+                'shape_suppressed' if self.args.shape_loss_mode
+                == 'controlled_local_shape' else 'shape_shuffle')
             save_image(
                 shuffled_vis,
                 os.path.join(
-                    cam_dir, f'shape_shuffle_iter{iteration:05d}.png'),
+                    cam_dir, f'{suppressed_name}_iter{iteration:05d}.png'),
                 nrow=8,
                 padding=2,
             )
@@ -403,10 +730,13 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
         if self._last_shape_lowpass_image is not None:
             lowpass_vis = self._normalize_for_save(
                 self._last_shape_lowpass_image)
+            positive_name = (
+                'shape_bilateral' if self.args.shape_loss_mode
+                == 'controlled_local_shape' else 'shape_lowpass')
             save_image(
                 lowpass_vis,
                 os.path.join(
-                    cam_dir, f'shape_lowpass_iter{iteration:05d}.png'),
+                    cam_dir, f'{positive_name}_iter{iteration:05d}.png'),
                 nrow=8,
                 padding=2,
             )
@@ -417,6 +747,35 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
                 soft_mask_vis,
                 os.path.join(
                     cam_dir, f'softcam_union_iter{iteration:05d}.png'),
+                nrow=8,
+                padding=2,
+            )
+        if self._foreground_blob_mask is not None:
+            blob_mask_vis = self._foreground_blob_mask.detach().cpu().expand(
+                -1, 3, -1, -1).clamp(0, 1)
+            save_image(
+                blob_mask_vis,
+                os.path.join(
+                    cam_dir, f'blob_mask_iter{iteration:05d}.png'),
+                nrow=8,
+                padding=2,
+            )
+        if self._last_blob_class_view is not None:
+            blob_view = self._last_blob_class_view
+            save_image(
+                self._normalize_for_save(blob_view),
+                os.path.join(
+                    cam_dir, f'blob_view_iter{iteration:05d}.png'),
+                nrow=8,
+                padding=2,
+            )
+            blob_overlay, _, _ = self._compute_cam_overlay(
+                blob_view, labels,
+                getattr(self.args, 'cam_vis_alpha', 0.5))
+            save_image(
+                blob_overlay,
+                os.path.join(
+                    cam_dir, f'blob_camoverlay_iter{iteration:05d}.png'),
                 nrow=8,
                 padding=2,
             )
@@ -878,6 +1237,7 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
         conf_drop = float(getattr(args, 'erase_conf_drop', 0.6))
         conf_abs = float(getattr(args, 'erase_conf_abs', 0.1))
         decay = float(getattr(args, 'erase_round_decay', 1.0))
+        blob_mode = self._blob_foreground_active()
 
         active = initial_active.detach().clone().bool()  # [B]
         # round 1의 confidence p1도 clean confidence p0와 비교해야 한다.
@@ -900,9 +1260,20 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
             # fresh graph. index_select의 gradient는 원본 latent의 해당 샘플로
             # scatter되므로 active subset만 teacher에 넣어도 된다.
             image2_all = self._latent_to_image(latent)
+            if blob_mode:
+                # Class/erase 경로는 고정 blob 밖의 latent를 보지 않는다.
+                image2_all = self._make_blob_foreground_view(image2_all)
             image2 = image2_all.index_select(0, active_idx)
             labels_active = labels.index_select(0, active_idx)
             H, W = image2.shape[-2:]
+            if blob_mode:
+                blob_roi = self._foreground_blob_mask.to(
+                    device=image2.device, dtype=image2.dtype)
+                if blob_roi.shape[-2:] != (H, W):
+                    blob_roi = F.interpolate(
+                        blob_roi, size=(H, W),
+                        mode='bilinear', align_corners=False)
+                active_blob_roi = blob_roi.index_select(0, active_idx)
 
             if erased_mask is None:
                 erased_mask = torch.zeros(
@@ -916,13 +1287,17 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
 
             # ---- 다음에 지울 영역 = 현재 이미지 CAM 의 (안 지운) 상위 ratio ----
             with torch.no_grad():
+                previous_bn_enabled = self.bn_matcher.enabled
                 self.bn_matcher.enabled = False
-                fill = image2.detach().mean(dim=[2, 3], keepdim=True)
+                if blob_mode:
+                    fill = self._make_blob_background(image2)
+                else:
+                    fill = image2.detach().mean(dim=[2, 3], keepdim=True)
                 probe = (image2.detach() * (1 - active_erased_mask)
                          + fill * active_erased_mask)
                 _ = self.teacher_model(probe)                # hook 이 _cam_features 채움
                 cam = self._get_cam_heatmap(labels_active)   # [B_active, hf, wf]
-                self.bn_matcher.enabled = True
+                self.bn_matcher.enabled = previous_bn_enabled
 
                 # 이 round가 시작됐다는 것은 직전 confidence gate를 통과했다는
                 # 뜻이므로, 현재 CAM은 유효한 foreground 후보로 union에 포함한다.
@@ -933,14 +1308,44 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
                                        mode='bilinear', align_corners=False).squeeze(1)
                 cam_up = cam_up.masked_fill(
                     active_erased_mask.squeeze(1) > 0.5, float('-inf'))
-                n_cells = H * W
-                k_cells = min(max(int(n_cells * ratio), 1), n_cells - 1)
-                thr = cam_up.flatten(1).kthvalue(
-                    n_cells - k_cells, dim=1).values
+                if blob_mode:
+                    # 각 round의 ratio는 전체 이미지가 아니라 고정 blob 면적을
+                    # 기준으로 한다. CAM이 blob 밖으로 새어도 erase 후보가 될 수 없다.
+                    roi_threshold = float(getattr(
+                        args, 'blob_erase_min_mask', 0.50))
+                    roi = active_blob_roi.squeeze(1) >= roi_threshold
+                    available = roi & (
+                        active_erased_mask.squeeze(1) <= 0.5)
+                    new_erase = torch.zeros_like(cam_up, dtype=torch.bool)
+                    finite = torch.zeros(
+                        cam_up.shape[0], dtype=torch.bool,
+                        device=cam_up.device)
+                    for sample_idx in range(cam_up.shape[0]):
+                        available_index = available[sample_idx].flatten().nonzero(
+                            as_tuple=True)[0]
+                        if available_index.numel() == 0:
+                            continue
+                        roi_cells = int(roi[sample_idx].sum().item())
+                        k_cells = min(
+                            max(int(roi_cells * ratio), 1),
+                            int(available_index.numel()))
+                        scores = cam_up[sample_idx].flatten().index_select(
+                            0, available_index)
+                        selected_local = torch.topk(
+                            scores, k=k_cells, largest=True).indices
+                        selected = available_index.index_select(
+                            0, selected_local)
+                        new_erase[sample_idx].flatten()[selected] = True
+                        finite[sample_idx] = True
+                else:
+                    n_cells = H * W
+                    k_cells = min(max(int(n_cells * ratio), 1), n_cells - 1)
+                    thr = cam_up.flatten(1).kthvalue(
+                        n_cells - k_cells, dim=1).values
+                    finite = torch.isfinite(thr)
 
                 # tie 등으로 남은 유한 CAM 영역이 없는 샘플만 종료.
                 # 한 샘플의 문제로 배치 전체를 break하지 않는다.
-                finite = torch.isfinite(thr)
                 if not finite.all():
                     active[active_idx[~finite]] = False
                     active_idx = active_idx[finite]
@@ -948,23 +1353,37 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
                     labels_active = labels_active[finite]
                     active_erased_mask = active_erased_mask[finite]
                     cam_up = cam_up[finite]
-                    thr = thr[finite]
+                    if blob_mode:
+                        active_blob_roi = active_blob_roi[finite]
+                        new_erase = new_erase[finite]
+                    else:
+                        thr = thr[finite]
                     if active_idx.numel() == 0:
                         break
 
-                new_erase = (cam_up >= thr.view(-1, 1, 1)).float().unsqueeze(1)
+                if blob_mode:
+                    new_erase = new_erase.float().unsqueeze(1)
+                else:
+                    new_erase = (
+                        cam_up >= thr.view(-1, 1, 1)).float().unsqueeze(1)
                 updated_mask = torch.clamp(active_erased_mask + new_erase, 0, 1)
                 erased_mask[active_idx] = updated_mask
 
             # ---- erased 이미지 (grad 는 안 지운 픽셀로만) → bounded loss ----
-            fill = image2.detach().mean(dim=[2, 3], keepdim=True)
+            if blob_mode:
+                fill = self._make_blob_background(image2)
+            else:
+                fill = image2.detach().mean(dim=[2, 3], keepdim=True)
             erased_image = image2 * (1 - updated_mask) + fill * updated_mask
             erased_aug = self._random_jitter(
                 erased_image, padding=args.jitter_padding,
                 generator=self._erase_jitter_gen)
+            previous_bn_enabled = self.bn_matcher.enabled
             self.bn_matcher.enabled = False
-            out_er = self.teacher_model(erased_aug)
-            self.bn_matcher.enabled = True
+            try:
+                out_er = self.teacher_model(erased_aug)
+            finally:
+                self.bn_matcher.enabled = previous_bn_enabled
 
             # ``ce``는 기존 동작이다. ``target_margin``은 erased view를
             # confidence 1까지 계속 밀지 않고, target이 strongest competitor보다
@@ -1029,11 +1448,35 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
         image = self._latent_to_image(latent)
         self._select_nearest_cam_anchors(
             image, labels, stage_idx=stage_idx, iteration=iteration)
-        aug_image = self._random_jitter(image, padding=args.jitter_padding)
-        output = self.teacher_model(aug_image)
+
+        # Stage-0 checkpoint에서 바로 Stage 1을 재개한 경우에도 첫 update 전에
+        # 현재 latent의 CAM으로 mask를 고정한다. 일반 실행에서는 stage-end hook이
+        # 이미 mask를 만들었으므로 이 경로는 실행되지 않는다.
+        lock_stage = int(getattr(args, 'blob_lock_stage', 0))
+        if (getattr(args, 'use_blob_foreground', False)
+                and self._foreground_blob_mask is None
+                and stage_idx > lock_stage):
+            self._lock_foreground_blob(
+                latent, labels, stage_idx=stage_idx, resolution=resolution)
+
+        blob_active = self._blob_foreground_active()
+        if blob_active:
+            class_view = self._make_blob_foreground_view(image, record=True)
+            aug_class_view = self._random_jitter(
+                class_view, padding=args.jitter_padding)
+
+            # 실제 저장/QAT에 쓰일 full class view에서 BN 통계를 계산한다.
+            # 저주파 background는 detach되어 있으므로 BN/CE/CAM이 바꾸는
+            # 학습 가능한 영역은 고정 blob뿐이다.
+            output = self.teacher_model(aug_class_view)
+            bn_loss = self.bn_matcher.compute_loss()
+        else:
+            aug_image = self._random_jitter(
+                image, padding=args.jitter_padding)
+            output = self.teacher_model(aug_image)
+            bn_loss = self.bn_matcher.compute_loss()
 
         onehot_loss = self.criterion(output, labels)
-        bn_loss = self.bn_matcher.compute_loss()
 
         tv_loss = torch.zeros(1, device=self.device)
         if args.lambda_tv > 0:
@@ -1095,6 +1538,11 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
         self._last_shape_foreground_mask = None
         self._last_shape_lowpass_image = None
         self._last_shape_lowpass_size = 0
+        self._last_shape_positive_margin = 0.0
+        self._last_shape_negative_margin = 0.0
+        self._last_shape_positive_satisfied_ratio = 0.0
+        self._last_shape_negative_satisfied_ratio = 0.0
+        self._last_shape_transform = 'none'
         if (args.use_shape_shuffle and args.lambda_shape > 0
                 and stage_idx >= shape_min_stage):
             if shape_ramp_once and stage_idx > shape_min_stage:
@@ -1113,6 +1561,8 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
         if shape_weight > 0:
             shape_mode = getattr(args, 'shape_loss_mode', 'legacy')
             image_shuffle = self._latent_to_image(latent)
+            if blob_active:
+                image_shuffle = self._make_blob_foreground_view(image_shuffle)
             if shape_mode == 'target_margin':
                 clean_conf = F.softmax(output.detach(), dim=1).gather(
                     1, labels.unsqueeze(1)).squeeze(1)
@@ -1224,6 +1674,80 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
                             (margin_drop.detach() >= required_drop)
                             .float().mean().item())
                         (shape_weight * shape_loss).backward()
+            elif shape_mode == 'controlled_local_shape':
+                # Controlled suppression objective:
+                #   positive: bilateral view에서도 target margin을 유지한다.
+                #   negative: 그 view의 grid-6 local arrangement를 깨면
+                #             target이 더 이상 strongest class가 아니어야 한다.
+                # 두 hinge를 독립적으로 제한하여 negative view만 망가뜨리는
+                # 상대-margin 우회를 줄인다.
+                clean_conf = F.softmax(output.detach(), dim=1).gather(
+                    1, labels.unsqueeze(1)).squeeze(1)
+                active = clean_conf >= float(
+                    getattr(args, 'shape_start_conf', 0.3))
+                active_idx = active.nonzero(as_tuple=True)[0]
+                self._last_shape_active = int(active_idx.numel())
+                if active_idx.numel() > 0:
+                    active_images = image_shuffle.index_select(0, active_idx)
+                    labels_shape = labels.index_select(0, active_idx)
+                    positive_view = self._bilateral_shape_view(active_images)
+
+                    transform_choice = int(torch.randint(
+                        0, 2, (1,), device=active_images.device,
+                        generator=self._shape_shuffle_gen).item())
+                    transform = ('shuffle' if transform_choice == 0
+                                 else 'rotation')
+                    negative_view = self._grid_local_shape_suppression(
+                        positive_view, transform)
+                    self._last_shape_transform = transform
+
+                    # 진단 이미지는 원래 batch 순서를 유지한다.
+                    self._last_shape_lowpass_image = (
+                        image_shuffle.detach().clone())
+                    self._last_shape_lowpass_image[active_idx] = (
+                        positive_view.detach())
+                    self._last_shape_shuffled_image = (
+                        image_shuffle.detach().clone())
+                    self._last_shape_shuffled_image[active_idx] = (
+                        negative_view.detach())
+
+                    previous_bn_enabled = self.bn_matcher.enabled
+                    self.bn_matcher.enabled = False
+                    output_positive = self.teacher_model(positive_view)
+                    output_negative = self.teacher_model(negative_view)
+                    self.bn_matcher.enabled = previous_bn_enabled
+
+                    positive_margins = self._target_logit_margin(
+                        output_positive, labels_shape)
+                    negative_margins = self._target_logit_margin(
+                        output_negative, labels_shape)
+                    positive_required = float(getattr(
+                        args, 'shape_margin', 1.0))
+                    negative_upper = float(getattr(
+                        args, 'shape_negative_margin', 0.0))
+                    positive_per_sample = F.relu(
+                        positive_required - positive_margins)
+                    negative_per_sample = F.relu(
+                        negative_margins - negative_upper)
+                    shape_loss = (
+                        positive_per_sample + negative_per_sample
+                    ).sum() / labels.shape[0]
+
+                    positive_ok = positive_margins.detach() >= positive_required
+                    negative_ok = negative_margins.detach() <= negative_upper
+                    self._last_shape_positive_margin = (
+                        positive_margins.detach().mean().item())
+                    self._last_shape_negative_margin = (
+                        negative_margins.detach().mean().item())
+                    self._last_shape_margin = (
+                        self._last_shape_positive_margin)
+                    self._last_shape_positive_satisfied_ratio = (
+                        positive_ok.float().mean().item())
+                    self._last_shape_negative_satisfied_ratio = (
+                        negative_ok.float().mean().item())
+                    self._last_shape_satisfied_ratio = (
+                        (positive_ok & negative_ok).float().mean().item())
+                    (shape_weight * shape_loss).backward()
             elif shape_mode in ('lowpass_margin',
                                  'multiscale_lowpass_margin'):
                 # Fine texture를 제거한 view 자체가 target을 판별할 수 있도록
@@ -1338,6 +1862,11 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
                       + shape_weight * shape_loss.detach()
                       + args.lambda_adv_erase * adv_erase_loss.detach())
 
+        # Stage 1 이후에는 모든 gradient를 고정 blob에 집중시킨다.
+        # BN/class/erase는 이미 view 구성에서 바깥 gradient가 0이고, 이 gate는
+        # TV/L2 등 latent 직접 loss가 raw 배경을 다시 크게 바꾸는 것을 막는다.
+        self._gate_blob_latent_gradient(latent)
+
         # Gradient clipping (NaN-safe)
         grad_norm = 0.0
         if latent.grad is not None:
@@ -1413,7 +1942,25 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
                         f"sat={self._last_shape_satisfied_ratio:.2f},"
                         f"size={self._last_shape_lowpass_size})"
                     )
+                elif shape_mode == 'controlled_local_shape':
+                    shape_str += (
+                        f"(pos={self._last_shape_positive_margin:.3f},"
+                        f"pos_sat={self._last_shape_positive_satisfied_ratio:.2f},"
+                        f"neg={self._last_shape_negative_margin:.3f},"
+                        f"neg_sat={self._last_shape_negative_satisfied_ratio:.2f},"
+                        f"joint_sat={self._last_shape_satisfied_ratio:.2f},"
+                        f"transform={self._last_shape_transform})"
+                    )
                 shape_str += " | "
+            blob_str = ""
+            if getattr(args, 'use_blob_foreground', False):
+                blob_str = (
+                    f"Blob(active={int(blob_active)},"
+                    f"area={self._last_blob_area:.3f},"
+                    f"grad_in={self._last_blob_grad_inside:.2e},"
+                    f"grad_out={self._last_blob_grad_outside:.2e},"
+                    f"ratio={self._last_blob_grad_ratio:.1f}): | "
+                )
             print(f"[Stage{stage_idx} "
                   f"Iter {iteration:05d}] "
                   f"Loss: {total_loss.item():.4f} | "
@@ -1433,6 +1980,7 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
                   f"d={getattr(self, '_last_cam_anchor_distance', 0):.3f},"
                   f"max={getattr(self, '_last_cam_anchor_distance_max', 0):.3f}) | "
                   f"{edge_str}"
+                  f"{blob_str}"
                   f"{shape_str}"
                   f"{adv_erase_str}"
                   f"L2: {l2_loss.item():.4f} | "
@@ -1460,6 +2008,11 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
                 self, '_last_edge_background_ratio', 0.0),
             'edge_background_loss': getattr(
                 self, '_last_edge_background_loss', 0.0),
+            'blob_active': int(blob_active),
+            'blob_area': self._last_blob_area,
+            'blob_grad_inside': self._last_blob_grad_inside,
+            'blob_grad_outside': self._last_blob_grad_outside,
+            'blob_grad_ratio': self._last_blob_grad_ratio,
             'shape': shape_loss.item(),
             'shape_weight': shape_weight,
             'shape_active': self._last_shape_active,
@@ -1469,6 +2022,13 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
             'shape_selected_patches_min': self._last_shape_selected_patches_min,
             'shape_selected_patches_max': self._last_shape_selected_patches_max,
             'shape_lowpass_size': self._last_shape_lowpass_size,
+            'shape_positive_margin': self._last_shape_positive_margin,
+            'shape_negative_margin': self._last_shape_negative_margin,
+            'shape_positive_satisfied_ratio': (
+                self._last_shape_positive_satisfied_ratio),
+            'shape_negative_satisfied_ratio': (
+                self._last_shape_negative_satisfied_ratio),
+            'shape_transform': self._last_shape_transform,
             'adv_erase': adv_erase_loss.item(),
             'erase_margin': self._last_erase_margin,
             'erase_satisfied_ratio': self._last_erase_satisfied_ratio,
@@ -1502,13 +2062,18 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
                 "shape\tshape_weight\tshape_active\tshape_margin\t"
                 "shape_satisfied_ratio\tshape_selected_patches\t"
                 "shape_selected_patches_min\tshape_selected_patches_max\t"
-                "shape_lowpass_size\tedge\tgrad\tcam_entropy\tadv_erase\t"
+                "shape_lowpass_size\tshape_positive_margin\t"
+                "shape_negative_margin\tshape_positive_satisfied_ratio\t"
+                "shape_negative_satisfied_ratio\tshape_transform\t"
+                "edge\tgrad\tcam_entropy\tadv_erase\t"
                 "erase_margin\terase_satisfied_ratio\t"
                 "erase_rounds_mean\terase_rounds_min\terase_rounds_max\t"
                 "erase_active_start\terase_round_hist\t"
                 "edge_direction\tedge_isolation\tedge_multiscale\t"
                 "soft_cam_area\tedge_background_ratio\t"
-                "edge_background_loss\n"
+                "edge_background_loss\tblob_active\tblob_area\t"
+                "blob_grad_inside\tblob_grad_outside\t"
+                "blob_grad_ratio\n"
             )
             for m in loss_history:
                 f.write(
@@ -1524,6 +2089,11 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
                     f"{m.get('shape_selected_patches_min', 0)}\t"
                     f"{m.get('shape_selected_patches_max', 0)}\t"
                     f"{m.get('shape_lowpass_size', 0)}\t"
+                    f"{m.get('shape_positive_margin', 0.0):.6f}\t"
+                    f"{m.get('shape_negative_margin', 0.0):.6f}\t"
+                    f"{m.get('shape_positive_satisfied_ratio', 0.0):.6f}\t"
+                    f"{m.get('shape_negative_satisfied_ratio', 0.0):.6f}\t"
+                    f"{m.get('shape_transform', 'none')}\t"
                     f"{m.get('edge', 0.0):.6f}\t{m['grad']:.6f}\t"
                     f"{m.get('cam_entropy', 0.0):.6f}\t"
                     f"{m.get('adv_erase', 0.0):.6f}\t"
@@ -1539,7 +2109,12 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
                     f"{m.get('edge_multiscale', 0.0):.6f}\t"
                     f"{m.get('soft_cam_area', 0.0):.6f}\t"
                     f"{m.get('edge_background_ratio', 0.0):.6f}\t"
-                    f"{m.get('edge_background_loss', 0.0):.6f}\n"
+                    f"{m.get('edge_background_loss', 0.0):.6f}\t"
+                    f"{m.get('blob_active', 0)}\t"
+                    f"{m.get('blob_area', 0.0):.6f}\t"
+                    f"{m.get('blob_grad_inside', 0.0):.9f}\t"
+                    f"{m.get('blob_grad_outside', 0.0):.9f}\t"
+                    f"{m.get('blob_grad_ratio', 0.0):.6f}\n"
                 )
         print(f"  -> Loss history 저장: {loss_path}")
 
@@ -1590,14 +2165,17 @@ def parse_args():
                     help='shape ramp를 최초 적용 stage에서만 수행하고 이후 stage는 full weight')
     ap.add_argument('--shape_loss_mode',
                     choices=['legacy', 'target_margin', 'cam_relative_margin',
-                             'lowpass_margin', 'multiscale_lowpass_margin'],
+                             'lowpass_margin', 'multiscale_lowpass_margin',
+                             'controlled_local_shape'],
                     default='legacy',
                     help='legacy=shuffled max-confidence 최소화, '
                          'target_margin=전체 shuffle 후 target이 경쟁 class에 지도록 bounded hinge, '
                          'cam_relative_margin=CAM foreground macro-patch만 섞은 뒤 '
                          'clean 대비 target margin 감소를 요구, '
                          'lowpass_margin=고정 저해상도 view에서 positive target margin을 요구, '
-                         'multiscale_lowpass_margin=여러 저해상도를 순환')
+                         'multiscale_lowpass_margin=여러 저해상도를 순환, '
+                         'controlled_local_shape=bilateral positive와 grid-6 '
+                         'shuffle/rotation negative를 함께 사용')
     ap.add_argument('--shape_margin', type=float, default=0.5,
                     help='target_margin의 non-target 우위 또는 '
                          'cam_relative_margin의 clean 대비 logit-margin 감소량')
@@ -1613,6 +2191,17 @@ def parse_args():
                     help='lowpass_margin의 downsample 해상도')
     ap.add_argument('--shape_lowpass_sizes', type=str, default='28,40,56',
                     help='multiscale_lowpass_margin에서 순환할 해상도 목록')
+    ap.add_argument('--shape_negative_margin', type=float, default=0.0,
+                    help='controlled_local_shape negative view의 target-margin 상한')
+    ap.add_argument('--shape_grid_size', type=int, default=6,
+                    help='controlled_local_shape의 local-shape suppression grid')
+    ap.add_argument('--shape_bilateral_kernel_size', type=int, default=5,
+                    help='differentiable bilateral positive view의 홀수 kernel 크기')
+    ap.add_argument('--shape_bilateral_sigma_color', type=float,
+                    default=170.0 / 255.0,
+                    help='[0,1] pixel 공간에서 bilateral color sigma')
+    ap.add_argument('--shape_bilateral_sigma_space', type=float, default=75.0,
+                    help='bilateral spatial sigma (pixel 단위)')
     ap.add_argument('--edge_loss_mode', choices=['entropy', 'contour'],
                     default='contour',
                     help='entropy=기존 edge concentration, '
@@ -1666,11 +2255,30 @@ def parse_args():
     ap.add_argument('--use_cam_anchor_grid', action='store_true',
                     help='clean CAM 무게중심을 nearest 3x3 safe anchor에 한 번 고정하고, '
                          'CAM-area ramp로 anchor compactness를 적용')
+    ap.add_argument('--use_blob_foreground', action='store_true',
+                    help='lock stage 종료 CAM component를 고정하고 이후 class/erase를 '
+                         '그 blob 내부에만 제한')
+    ap.add_argument('--blob_lock_stage', type=int, default=0,
+                    help='foreground 후보 blob을 고정할 stage index')
+    ap.add_argument('--blob_threshold', type=float, default=0.35,
+                    help='peak-normalized CAM connected component threshold')
+    ap.add_argument('--blob_temperature', type=float, default=0.10,
+                    help='고정 blob 내부 CAM soft-mask sigmoid temperature')
+    ap.add_argument('--blob_dilation', type=int, default=15,
+                    help='고정 blob 주변부 확장 kernel (0/1이면 비활성)')
+    ap.add_argument('--blob_outside_grad_scale', type=float, default=0.10,
+                    help='blob 밖으로 전달할 TV/L2 등 latent 직접 gradient 비율')
+    ap.add_argument('--blob_background_amplitude', type=float, default=0.10,
+                    help='class view 바깥 저주파 배경의 pixel-space 진폭')
+    ap.add_argument('--blob_background_grid', type=int, default=7,
+                    help='class view 바깥 저주파 배경 noise grid 크기')
+    ap.add_argument('--blob_erase_min_mask', type=float, default=0.50,
+                    help='erase 후보로 인정할 고정 soft-blob mask 최솟값')
     adaptive_ns, remaining = ap.parse_known_args()
     sys.argv = [sys.argv[0]] + remaining
 
     # 나머지 인자는 multistage wrapper 의 parser 로 (dataset 기본값/검증 포함)
-    from shapeq_coarse2fine_multistage import parse_args as base_parse_args
+    from shapeq_generator_config import parse_args as base_parse_args
     args = base_parse_args()
     for key, val in vars(adaptive_ns).items():
         setattr(args, key, val)
@@ -1693,7 +2301,7 @@ def parse_args():
     if args.batch_end is not None and args.batch_end <= args.batch_start:
         raise ValueError('--batch_end must be greater than --batch_start')
     if args.erase_margin < 0 or args.shape_margin < 0:
-        raise ValueError('erase/shape margins must be non-negative')
+        raise ValueError('erase/shape positive margins must be non-negative')
     if not 0 <= args.shape_start_conf <= 1:
         raise ValueError('--shape_start_conf must be in [0, 1]')
     if not 0 < args.shape_cam_mass_fraction <= 1:
@@ -1711,6 +2319,19 @@ def parse_args():
                    for size in args.shape_lowpass_sizes)):
         raise ValueError(
             'every --shape_lowpass_sizes value must be between 1 and img_size')
+    if args.shape_grid_size < 2:
+        raise ValueError('--shape_grid_size must be at least 2')
+    if (args.shape_bilateral_kernel_size < 1
+            or args.shape_bilateral_kernel_size % 2 == 0):
+        raise ValueError(
+            '--shape_bilateral_kernel_size must be a positive odd integer')
+    if (args.shape_bilateral_sigma_color <= 0
+            or args.shape_bilateral_sigma_space <= 0):
+        raise ValueError('bilateral sigma values must be positive')
+    if (args.shape_loss_mode == 'controlled_local_shape'
+            and args.no_input_normalize):
+        raise ValueError(
+            'controlled_local_shape requires dataset input normalization')
     if (args.shape_loss_mode == 'cam_relative_margin'
             and args.img_size % args.patch_size != 0):
         raise ValueError(
@@ -1750,6 +2371,22 @@ def parse_args():
         raise ValueError('--cam_area_min_stage must be non-negative')
     if args.cam_area_warmup_iters < 0 or args.cam_area_ramp_iters < 0:
         raise ValueError('CAM area warm-up/ramp iterations must be non-negative')
+    if args.blob_lock_stage < 0 or args.blob_lock_stage >= len(args.resolutions):
+        raise ValueError('--blob_lock_stage must index one of --resolutions')
+    if not 0 <= args.blob_threshold <= 1:
+        raise ValueError('--blob_threshold must be in [0, 1]')
+    if args.blob_temperature <= 0:
+        raise ValueError('--blob_temperature must be positive')
+    if args.blob_dilation < 0:
+        raise ValueError('--blob_dilation must be non-negative')
+    if not 0 <= args.blob_outside_grad_scale <= 1:
+        raise ValueError('--blob_outside_grad_scale must be in [0, 1]')
+    if args.blob_background_amplitude < 0:
+        raise ValueError('--blob_background_amplitude must be non-negative')
+    if args.blob_background_grid < 2:
+        raise ValueError('--blob_background_grid must be at least 2')
+    if not 0 <= args.blob_erase_min_mask <= 1:
+        raise ValueError('--blob_erase_min_mask must be in [0, 1]')
     return args
 
 
@@ -1788,6 +2425,14 @@ def main():
         print(f"  shape_lowpass_sizes={args.shape_lowpass_sizes}  "
               f"schedule=iteration-cycle  "
               f"required_target_margin={args.shape_margin}")
+    elif args.shape_loss_mode == 'controlled_local_shape':
+        print(f"  shape_controlled=bilateral-positive + "
+              f"grid{args.shape_grid_size}-shuffle/rotation-negative")
+        print(f"  shape_margins=positive>={args.shape_margin}  "
+              f"negative<={args.shape_negative_margin}")
+        print(f"  bilateral=kernel{args.shape_bilateral_kernel_size}  "
+              f"sigma_color={args.shape_bilateral_sigma_color}  "
+              f"sigma_space={args.shape_bilateral_sigma_space}")
     print(f"  cam_entropy_band=[{args.cam_min_entropy}, "
           f"{args.cam_target_entropy}]")
     print(f"  cam_entropy_min_stage={args.cam_entropy_min_stage}  "
@@ -1804,6 +2449,14 @@ def main():
           f"anchors=nearest [1/3, 1/2, 2/3]^2  "
           f"selection=clean@stage{args.cam_area_min_stage}/"
           f"iter{args.cam_area_warmup_iters}")
+    print(f"  blob_foreground={args.use_blob_foreground}  "
+          f"lock_stage={args.blob_lock_stage}  "
+          f"threshold/temperature/dilation={args.blob_threshold}/"
+          f"{args.blob_temperature}/{args.blob_dilation}")
+    print(f"  blob_outside_grad={args.blob_outside_grad_scale}  "
+          f"background_amp/grid={args.blob_background_amplitude}/"
+          f"{args.blob_background_grid}  "
+          f"erase_min_mask={args.blob_erase_min_mask}")
     print(f"  총 {args.total_images}장 생성 예정 "
           f"({num_batches} global batches x {args.batch_size}); "
           f"이 process는 batch [{batch_start}, {batch_end}) 처리")

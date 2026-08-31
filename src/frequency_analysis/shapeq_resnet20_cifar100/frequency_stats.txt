@@ -1,2 +1,0 @@
-Method	LF_Ratio	DC_Power	HF_LF_Ratio
-shapeq_resnet20_cifar100	0.329169	9.773871e-02	0.679318

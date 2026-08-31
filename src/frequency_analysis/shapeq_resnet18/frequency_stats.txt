@@ -1,2 +1,0 @@
-Method	LF_Ratio	DC_Power	HF_LF_Ratio
-shapeq_resnet18	0.367662	3.450957e-02	0.573296

@@ -2,9 +2,7 @@
 # =============================================================================
 # Adaptive multi-erase (confidence-gated cascade) 생성 실험 — 경량/시각화용.
 #
-# 별도 파일 shapeq_adaptive_erase.py (원본 비침습 subclass) 를 실행한다.
-# 원본 shapeq_coarse2fine_multistage.py 는 '단일 erase'로 그대로 남아있으므로,
-# 같은 --seed 로 두 스크립트를 돌리면 단일 vs adaptive A/B 가 된다.
+# shapeq_adaptive_erase.py의 adaptive erase + structural objective를 실행한다.
 #
 # 목적: QAT까지 가기 전에, cascade가 실제로 동작하는지 눈으로 확인.
 #   - 로그의 AdvErase histogram에서 샘플별 round 수가 달라지는지
@@ -88,6 +86,22 @@ SHAPE_CAM_MIN_PATCHES="${SHAPE_CAM_MIN_PATCHES:-3}"
 SHAPE_CAM_MAX_PATCHES="${SHAPE_CAM_MAX_PATCHES:-8}"
 SHAPE_LOWPASS_SIZE="${SHAPE_LOWPASS_SIZE:-56}"
 SHAPE_LOWPASS_SIZES="${SHAPE_LOWPASS_SIZES:-28,40,56}"
+SHAPE_NEGATIVE_MARGIN="${SHAPE_NEGATIVE_MARGIN:-0.0}"
+SHAPE_GRID_SIZE="${SHAPE_GRID_SIZE:-6}"
+SHAPE_BILATERAL_KERNEL="${SHAPE_BILATERAL_KERNEL:-5}"
+SHAPE_BILATERAL_SIGMA_COLOR="${SHAPE_BILATERAL_SIGMA_COLOR:-0.6666667}"
+SHAPE_BILATERAL_SIGMA_SPACE="${SHAPE_BILATERAL_SIGMA_SPACE:-75.0}"
+
+# Stage 0 CAM blob을 이후 foreground로 만드는 optimization support.
+USE_BLOB_FOREGROUND="${USE_BLOB_FOREGROUND:-0}"
+BLOB_LOCK_STAGE="${BLOB_LOCK_STAGE:-0}"
+BLOB_THRESHOLD="${BLOB_THRESHOLD:-0.35}"
+BLOB_TEMPERATURE="${BLOB_TEMPERATURE:-0.10}"
+BLOB_DILATION="${BLOB_DILATION:-15}"
+BLOB_OUTSIDE_GRAD_SCALE="${BLOB_OUTSIDE_GRAD_SCALE:-0.10}"
+BLOB_BACKGROUND_AMPLITUDE="${BLOB_BACKGROUND_AMPLITUDE:-0.10}"
+BLOB_BACKGROUND_GRID="${BLOB_BACKGROUND_GRID:-7}"
+BLOB_ERASE_MIN_MASK="${BLOB_ERASE_MIN_MASK:-0.50}"
 
 # ---- Adaptive multi-erase 파라미터 ----
 L_ERASE="${L_ERASE:-0}"          # lambda_adv_erase
@@ -101,10 +115,8 @@ ERASE_START_CONF="${ERASE_START_CONF:-0.3}"   # 객체 형성 전 조기 erase �
 ERASE_MIN_STAGE="${ERASE_MIN_STAGE:-1}"       # stage0(coarse 84) 배제
 ERASE_EVERY="${ERASE_EVERY:-1}"               # 시각화용 매 iter (비용 크면 ↑)
 
-# 근본 문제를 함께 다루는 재현 가능한 실험 preset:
-# (1) clean confidence가 생기면 stage0부터 spatial-arrangement hinge를 적용
-# (2) erase는 30% 누적 범위에서 target margin까지만 요구
-# (3) global contour/soft-CAM edge는 제외해 class-agnostic shortcut을 차단
+# 재현 가능한 구조 실험 preset. preset 1/2/4는 이전 A/B 재현용이며,
+# preset 3이 현재의 fixed-blob foreground 실험이다.
 if [[ "${STRUCTURAL_PRESET}" == "1" ]]; then
     L_EDGE=0
     SOFT_CAM_EDGE=0
@@ -153,25 +165,27 @@ elif [[ "${STRUCTURAL_PRESET}" == "2" ]]; then
     CAM_AREA_WARMUP_ITERS=100
     CAM_AREA_RAMP_ITERS=400
 elif [[ "${STRUCTURAL_PRESET}" == "3" ]]; then
-    # preset 3: shuffle 대신 저해상도 view가 target을 직접 판별하도록 한다.
-    # Fine texture가 사라진 56x56 view에서 margin까지만 positive gradient를 준다.
+    # preset 3: Stage 0에서 만들어진 단일 anchored CAM blob을 고정한다.
+    # 이후 class/CAM/erase와 BN은 실제 저장될 full blob view를 사용한다.
+    # 배경은 detach하고 TV/L2의 바깥 gradient도 0.1배로 제한한다.
     L_EDGE=0
     SOFT_CAM_EDGE=0
-    L_SHAPE=0.05
-    SHAPE_LOSS_MODE=lowpass_margin
-    SHAPE_MARGIN=1.0
-    SHAPE_START_CONF=0.3
-    SHAPE_LOWPASS_SIZE=56
-    SHAPE_MIN_STAGE=0
-    SHAPE_WARMUP_ITERS=0
-    SHAPE_RAMP_ITERS=300
-    SHAPE_RAMP_ONCE=1
+    L_SHAPE=0
+    USE_BLOB_FOREGROUND=1
+    BLOB_LOCK_STAGE=0
+    BLOB_THRESHOLD=0.35
+    BLOB_TEMPERATURE=0.10
+    BLOB_DILATION=15
+    BLOB_OUTSIDE_GRAD_SCALE=0.10
+    BLOB_BACKGROUND_AMPLITUDE=0.10
+    BLOB_BACKGROUND_GRID=7
+    BLOB_ERASE_MIN_MASK=0.50
     L_ERASE=0.05
     ERASE_LOSS_MODE=target_margin
     ERASE_MARGIN=1.0
     ERASE_RATIO=0.15
     ERASE_K_MAX=2
-    ERASE_MIN_STAGE=0
+    ERASE_MIN_STAGE=1
     ERASE_EVERY=2
     CAM_AREA_WARMUP_ITERS=100
     CAM_AREA_RAMP_ITERS=400
@@ -201,10 +215,8 @@ elif [[ "${STRUCTURAL_PRESET}" == "4" ]]; then
     CAM_AREA_RAMP_ITERS=400
 fi
 
-# Exact no-shape control: preset이 설정한 다른 값은 건드리지 않고 shape
-# branch만 끈다. preset block 뒤에서 적용해야 preset 3의 L_SHAPE=0.05를
-# 확실히 override할 수 있다. stage_update는 lambda_shape==0이면 low-pass
-# forward 자체를 실행하지 않는다.
+# Exact no-shape control: preset이 설정한 다른 값은 건드리지 않고 기존
+# shape branch만 끈다. preset 3은 이미 L_SHAPE=0이므로 결과에 추가 영향이 없다.
 if [[ "${NO_SHAPE_CONTROL}" == "1" ]]; then
     L_SHAPE=0
 elif [[ "${NO_SHAPE_CONTROL}" != "0" ]]; then
@@ -260,6 +272,10 @@ echo "  shape_loss=${SHAPE_LOSS_MODE} margin=${SHAPE_MARGIN} start_conf=${SHAPE_
 echo "  shape_cam_foreground=mass${SHAPE_CAM_MASS} patches=[${SHAPE_CAM_MIN_PATCHES},${SHAPE_CAM_MAX_PATCHES}]"
 echo "  shape_lowpass_size=${SHAPE_LOWPASS_SIZE}"
 echo "  shape_lowpass_sizes=${SHAPE_LOWPASS_SIZES}"
+echo "  shape_controlled=grid${SHAPE_GRID_SIZE} pos_margin=${SHAPE_MARGIN} neg_margin=${SHAPE_NEGATIVE_MARGIN}"
+echo "  bilateral=kernel${SHAPE_BILATERAL_KERNEL} sigma_color/space=${SHAPE_BILATERAL_SIGMA_COLOR}/${SHAPE_BILATERAL_SIGMA_SPACE}"
+echo "  blob_foreground=${USE_BLOB_FOREGROUND} lock_stage=${BLOB_LOCK_STAGE} threshold/temp/dilate=${BLOB_THRESHOLD}/${BLOB_TEMPERATURE}/${BLOB_DILATION}"
+echo "  blob_grad_outside=${BLOB_OUTSIDE_GRAD_SCALE} bg_amp/grid=${BLOB_BACKGROUND_AMPLITUDE}/${BLOB_BACKGROUND_GRID} erase_min_mask=${BLOB_ERASE_MIN_MASK}"
 echo "  cam_entropy_min_stage=${CAM_ENTROPY_MIN_STAGE} warmup=${CAM_ENTROPY_WARMUP_ITERS} ramp=${CAM_ENTROPY_RAMP_ITERS}"
 echo "  cam_area=${L_CAM_AREA}/A[${CAM_AREA_MIN},${CAM_AREA_MAX}] threshold=${CAM_AREA_THRESHOLD} temperature=${CAM_AREA_TEMPERATURE}"
 echo "  cam_area_min_stage=${CAM_AREA_MIN_STAGE} warmup=${CAM_AREA_WARMUP_ITERS} ramp=${CAM_AREA_RAMP_ITERS} ramp_once=1"
@@ -280,6 +296,11 @@ if [[ "${SOFT_CAM_EDGE}" == "1" ]]; then
     SOFT_CAM_ARGS+=(--use_soft_cam_edge)
 fi
 
+BLOB_FOREGROUND_ARGS=()
+if [[ "${USE_BLOB_FOREGROUND}" == "1" ]]; then
+    BLOB_FOREGROUND_ARGS+=(--use_blob_foreground)
+fi
+
 BALANCED_LABEL_ARGS=()
 if [[ "${BALANCED_LABELS}" == "1" && "${TARGET_CLASS}" == "-1" ]]; then
     BALANCED_LABEL_ARGS+=(--balanced_labels)
@@ -293,6 +314,11 @@ fi
 SHAPE_RAMP_ARGS=()
 if [[ "${SHAPE_RAMP_ONCE}" == "1" ]]; then
     SHAPE_RAMP_ARGS+=(--shape_ramp_once)
+fi
+
+SHAPE_ENABLE_ARGS=()
+if ! [[ "${L_SHAPE}" =~ ^0+([.]0+)?$ ]]; then
+    SHAPE_ENABLE_ARGS+=(--use_shape_shuffle)
 fi
 
 CUDA_VISIBLE_DEVICES="${GPU}" python -u shapeq_adaptive_erase.py \
@@ -330,6 +356,15 @@ CUDA_VISIBLE_DEVICES="${GPU}" python -u shapeq_adaptive_erase.py \
     --cam_area_warmup_iters "${CAM_AREA_WARMUP_ITERS}" \
     --cam_area_ramp_iters "${CAM_AREA_RAMP_ITERS}" \
     ${CAM_ANCHOR_ARGS[@]+"${CAM_ANCHOR_ARGS[@]}"} \
+    ${BLOB_FOREGROUND_ARGS[@]+"${BLOB_FOREGROUND_ARGS[@]}"} \
+    --blob_lock_stage "${BLOB_LOCK_STAGE}" \
+    --blob_threshold "${BLOB_THRESHOLD}" \
+    --blob_temperature "${BLOB_TEMPERATURE}" \
+    --blob_dilation "${BLOB_DILATION}" \
+    --blob_outside_grad_scale "${BLOB_OUTSIDE_GRAD_SCALE}" \
+    --blob_background_amplitude "${BLOB_BACKGROUND_AMPLITUDE}" \
+    --blob_background_grid "${BLOB_BACKGROUND_GRID}" \
+    --blob_erase_min_mask "${BLOB_ERASE_MIN_MASK}" \
     --lambda_cam_compact "${L_CAM_COMPACT}" --patch_size "${PATCH}" \
     --shape_min_stage "${SHAPE_MIN_STAGE}" \
     --shape_warmup_iters "${SHAPE_WARMUP_ITERS}" \
@@ -343,8 +378,13 @@ CUDA_VISIBLE_DEVICES="${GPU}" python -u shapeq_adaptive_erase.py \
     --shape_cam_max_patches "${SHAPE_CAM_MAX_PATCHES}" \
     --shape_lowpass_size "${SHAPE_LOWPASS_SIZE}" \
     --shape_lowpass_sizes "${SHAPE_LOWPASS_SIZES}" \
+    --shape_negative_margin "${SHAPE_NEGATIVE_MARGIN}" \
+    --shape_grid_size "${SHAPE_GRID_SIZE}" \
+    --shape_bilateral_kernel_size "${SHAPE_BILATERAL_KERNEL}" \
+    --shape_bilateral_sigma_color "${SHAPE_BILATERAL_SIGMA_COLOR}" \
+    --shape_bilateral_sigma_space "${SHAPE_BILATERAL_SIGMA_SPACE}" \
     --cam_target_entropy "${E_CAM}" --edge_target_entropy "${E_EDGE}" \
-    --use_shape_shuffle \
+    ${SHAPE_ENABLE_ARGS[@]+"${SHAPE_ENABLE_ARGS[@]}"} \
     --use_cam_erasing --lambda_adv_erase "${L_ERASE}" --cam_erase_ratio "${ERASE_RATIO}" \
     --erase_k_max "${ERASE_K_MAX}" \
     --erase_conf_drop "${ERASE_CONF_DROP}" \
@@ -361,7 +401,8 @@ echo ""
 echo "완료. 확인:"
 echo "  - 로그의 'AdvErase(...,hist=0:n0,1:n1,...)'로 샘플별 round 분포 확인"
 echo "  - ${OUT}/stageX_.../cam/ (camoverlay=erase전, erased_camoverlay=erase후, mask)"
-echo "  - cam/shape_foreground_iter*.png와 shape_shuffle_iter*.png로 선택/이동 영역 확인"
-echo "  - cam/shape_lowpass_iter*.png로 저해상도 structural view 확인"
+echo "  - preset3: stage0 cam/blob_mask_locked.png와 blob_view_locked.png 확인"
+echo "  - stage1/2 cam/blob_view_iter*.png 및 blob_camoverlay_iter*.png 확인"
+echo "  - 기존 mode: shape_foreground/shape_shuffle/shape_lowpass_iter*.png 확인"
 echo "  - cam/softcam_union_iter*.png와 로그 softA/bgR/bgL로 soft CAM 확인"
-echo "  - loss_history_batch0000.txt 의 erase_rounds_* / erase_round_hist 컬럼"
+echo "  - loss history의 blob_* 및 erase_rounds_* 컬럼 확인"

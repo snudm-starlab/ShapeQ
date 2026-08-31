@@ -1,2 +1,0 @@
-Method	LF_Ratio	DC_Power	HF_LF_Ratio
-shapeq	0.255160	3.670484e-02	0.973036

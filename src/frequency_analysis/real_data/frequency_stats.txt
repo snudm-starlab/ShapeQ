@@ -1,2 +1,0 @@
-Method	LF_Ratio	DC_Power	HF_LF_Ratio
-real_data	0.428740	4.050249e-02	0.444139
