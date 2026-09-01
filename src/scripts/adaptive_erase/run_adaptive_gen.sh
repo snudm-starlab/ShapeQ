@@ -38,8 +38,6 @@ NUM_SHARDS="${NUM_SHARDS:-}"
 # multi-stage recipe (config_imagenet.env 기준)
 STAGES_RES="${STAGES_RES:-84,140,224}"
 STAGES_ITERS="${STAGES_ITERS:-2500,2500,3500}"   # 시각화용으로 약간 축소 (원본 2500/2500/3500)
-STAGE_TRANSITION_NOISE="${STAGE_TRANSITION_NOISE:-0.02}"
-ALLOW_FINAL_LATENT_UPSAMPLE="${ALLOW_FINAL_LATENT_UPSAMPLE:-0}"
 LR="${LR:-0.02}"
 BN_PATIENCE="${BN_PATIENCE:-0}"   # 0 disables BN-loss early stopping
 
@@ -90,34 +88,11 @@ SHAPE_LOWPASS_SIZE="${SHAPE_LOWPASS_SIZE:-56}"
 SHAPE_LOWPASS_SIZES="${SHAPE_LOWPASS_SIZES:-28,40,56}"
 SHAPE_NEGATIVE_MARGIN="${SHAPE_NEGATIVE_MARGIN:-0.0}"
 SHAPE_GRID_SIZE="${SHAPE_GRID_SIZE:-6}"
+SHAPE_PART_GAP="${SHAPE_PART_GAP:-1.0}"
+SHAPE_BROKEN_GAP="${SHAPE_BROKEN_GAP:-1.0}"
 SHAPE_BILATERAL_KERNEL="${SHAPE_BILATERAL_KERNEL:-5}"
 SHAPE_BILATERAL_SIGMA_COLOR="${SHAPE_BILATERAL_SIGMA_COLOR:-0.6666667}"
 SHAPE_BILATERAL_SIGMA_SPACE="${SHAPE_BILATERAL_SIGMA_SPACE:-75.0}"
-
-# Stage 0 CAM blob을 이후 foreground로 만드는 optimization support.
-USE_BLOB_FOREGROUND="${USE_BLOB_FOREGROUND:-0}"
-BLOB_LOCK_STAGE="${BLOB_LOCK_STAGE:-0}"
-BLOB_THRESHOLD="${BLOB_THRESHOLD:-0.35}"
-BLOB_TEMPERATURE="${BLOB_TEMPERATURE:-0.10}"
-BLOB_DILATION="${BLOB_DILATION:-15}"
-BLOB_OUTSIDE_GRAD_SCALE="${BLOB_OUTSIDE_GRAD_SCALE:-0.10}"
-BLOB_BACKGROUND_AMPLITUDE="${BLOB_BACKGROUND_AMPLITUDE:-0.10}"
-BLOB_BACKGROUND_GRID="${BLOB_BACKGROUND_GRID:-7}"
-BLOB_BACKGROUND_MODE="${BLOB_BACKGROUND_MODE:-dynamic}"
-BLOB_ERASE_MIN_MASK="${BLOB_ERASE_MIN_MASK:-0.50}"
-
-# 최종 foreground/blob은 고정하고 fixed 저해상도 배경만 BN으로 보정.
-# 0이면 기존 생성 흐름과 완전히 동일하다.
-BLOB_BN_REFINE_ITERS="${BLOB_BN_REFINE_ITERS:-0}"
-BLOB_BN_REFINE_LR="${BLOB_BN_REFINE_LR:-0.01}"
-BLOB_BN_REFINE_TARGET="${BLOB_BN_REFINE_TARGET:-0.10}"
-BLOB_BN_REFINE_TARGET_PATIENCE="${BLOB_BN_REFINE_TARGET_PATIENCE:-20}"
-BLOB_BN_REFINE_TV="${BLOB_BN_REFINE_TV:-0.05}"
-BLOB_BN_REFINE_L2="${BLOB_BN_REFINE_L2:-0.05}"
-BLOB_BN_REFINE_CLASS_MARGIN="${BLOB_BN_REFINE_CLASS_MARGIN:-1.0}"
-BLOB_BN_REFINE_CLASS_WEIGHT="${BLOB_BN_REFINE_CLASS_WEIGHT:-1.0}"
-BLOB_BN_REFINE_MAX_AMPLITUDE="${BLOB_BN_REFINE_MAX_AMPLITUDE:-0.25}"
-BLOB_BN_REFINE_LOG_INTERVAL="${BLOB_BN_REFINE_LOG_INTERVAL:-10}"
 
 # ---- Adaptive multi-erase 파라미터 ----
 L_ERASE="${L_ERASE:-0}"          # lambda_adv_erase
@@ -131,8 +106,8 @@ ERASE_START_CONF="${ERASE_START_CONF:-0.3}"   # 객체 형성 전 조기 erase �
 ERASE_MIN_STAGE="${ERASE_MIN_STAGE:-1}"       # stage0(coarse 84) 배제
 ERASE_EVERY="${ERASE_EVERY:-1}"               # 시각화용 매 iter (비용 크면 ↑)
 
-# 재현 가능한 구조 실험 preset. preset 1/2/4는 이전 A/B 재현용이며,
-# preset 3이 현재의 fixed-blob foreground 실험이다.
+# 재현 가능한 구조 실험 preset. preset 1/2/4는 이전 A/B 재현용이고,
+# preset 5는 whole-part composition 실험이다.
 if [[ "${STRUCTURAL_PRESET}" == "1" ]]; then
     L_EDGE=0
     SOFT_CAM_EDGE=0
@@ -180,35 +155,10 @@ elif [[ "${STRUCTURAL_PRESET}" == "2" ]]; then
     ERASE_EVERY=2
     CAM_AREA_WARMUP_ITERS=100
     CAM_AREA_RAMP_ITERS=400
-elif [[ "${STRUCTURAL_PRESET}" == "3" ]]; then
-    # preset 3: Stage 0에서 만들어진 단일 anchored CAM blob을 고정한다.
-    # 이후 class/CAM/erase와 BN은 실제 저장될 full blob view를 사용한다.
-    # 배경은 detach하고 TV/L2의 바깥 gradient도 0.1배로 제한한다.
-    L_EDGE=0
-    SOFT_CAM_EDGE=0
-    L_SHAPE=0
-    USE_BLOB_FOREGROUND=1
-    BLOB_LOCK_STAGE=0
-    BLOB_THRESHOLD=0.35
-    BLOB_TEMPERATURE=0.10
-    BLOB_DILATION=15
-    BLOB_OUTSIDE_GRAD_SCALE=0.10
-    BLOB_BACKGROUND_AMPLITUDE=0.10
-    BLOB_BACKGROUND_GRID=7
-    BLOB_ERASE_MIN_MASK=0.50
-    L_ERASE=0.05
-    ERASE_LOSS_MODE=target_margin
-    ERASE_MARGIN=1.0
-    ERASE_RATIO=0.15
-    ERASE_K_MAX=2
-    ERASE_MIN_STAGE=1
-    ERASE_EVERY=2
-    CAM_AREA_WARMUP_ITERS=100
-    CAM_AREA_RAMP_ITERS=400
 elif [[ "${STRUCTURAL_PRESET}" == "4" ]]; then
     # preset 4: 28 -> 40 -> 56 low-pass view를 iteration마다 순환한다.
-    # 고정 해상도 하나에만 맞춘 coarse shortcut을 줄이면서 forward 수는
-    # preset 3과 동일하게 유지한다.
+    # 고정 해상도 하나에만 맞춘 coarse shortcut을 줄이면서 iteration당
+    # 추가 teacher forward는 하나로 유지한다.
     L_EDGE=0
     SOFT_CAM_EDGE=0
     L_SHAPE=0.05
@@ -229,10 +179,34 @@ elif [[ "${STRUCTURAL_PRESET}" == "4" ]]; then
     ERASE_EVERY=2
     CAM_AREA_WARMUP_ITERS=100
     CAM_AREA_RAMP_ITERS=400
+elif [[ "${STRUCTURAL_PRESET}" == "5" ]]; then
+    # Whole-Part Composition:
+    # whole image만 강하게 분류되고 strongest CAM part 하나 또는 spatial
+    # arrangement를 깨뜨린 view만으로는 같은 증거가 유지되지 않게 한다.
+    # erase는 남은 part도 target이 되도록 요구하여 이 objective와 반대이므로
+    # 첫 검증에서는 명시적으로 끈다.
+    L_EDGE=0
+    SOFT_CAM_EDGE=0
+    L_SHAPE=0.05
+    SHAPE_LOSS_MODE=composition_margin
+    SHAPE_START_CONF=0.3
+    SHAPE_GRID_SIZE=6
+    SHAPE_PART_GAP=1.0
+    SHAPE_BROKEN_GAP=1.0
+    SHAPE_MIN_STAGE=0
+    SHAPE_WARMUP_ITERS=0
+    SHAPE_RAMP_ITERS=300
+    SHAPE_RAMP_ONCE=1
+    L_ERASE=0
+    CAM_AREA_WARMUP_ITERS=100
+    CAM_AREA_RAMP_ITERS=400
+elif [[ "${STRUCTURAL_PRESET}" != "0" ]]; then
+    echo "STRUCTURAL_PRESET은 0, 1, 2, 4, 5 중 하나여야 합니다." >&2
+    exit 2
 fi
 
 # Exact no-shape control: preset이 설정한 다른 값은 건드리지 않고 기존
-# shape branch만 끈다. preset 3은 이미 L_SHAPE=0이므로 결과에 추가 영향이 없다.
+# shape branch만 끈다.
 if [[ "${NO_SHAPE_CONTROL}" == "1" ]]; then
     L_SHAPE=0
 elif [[ "${NO_SHAPE_CONTROL}" != "0" ]]; then
@@ -276,7 +250,6 @@ echo "  Adaptive multi-erase 생성 실험"
 echo "  structural_preset=${STRUCTURAL_PRESET}"
 echo "  no_shape_control=${NO_SHAPE_CONTROL} (1이면 preset의 shape branch만 비활성화)"
 echo "  stages=${STAGES_RES} iters=${STAGES_ITERS}  class=${TARGET_CLASS}"
-echo "  transition_noise=${STAGE_TRANSITION_NOISE} allow_final_latent_upsample=${ALLOW_FINAL_LATENT_UPSAMPLE}"
 echo "  batch=${BATCH} total=${TOTAL} balanced_labels=${BALANCED_LABELS}"
 echo "  global_batch_range=[${BATCH_START},${BATCH_END:-auto}) shard=${SHARD_ID:-none}/${NUM_SHARDS:-none}"
 echo "  lr=${LR} bn_patience=${BN_PATIENCE}"
@@ -285,15 +258,17 @@ echo "  edge=${L_EDGE} mode=${EDGE_MODE} dir/iso/ms=${EDGE_DIRECTION_W}/${EDGE_I
 echo "  soft_cam_edge=${SOFT_CAM_EDGE} threshold/temp/dilate/ema=${SOFT_CAM_THRESHOLD}/${SOFT_CAM_TEMPERATURE}/${SOFT_CAM_DILATION}/${SOFT_CAM_EMA}"
 echo "  edge_bg_weight=${EDGE_BG_WEIGHT} max_ratio=${EDGE_BG_MAX_RATIO} (0=metric-only)"
 echo "  shape_min_stage=${SHAPE_MIN_STAGE} warmup=${SHAPE_WARMUP_ITERS} ramp=${SHAPE_RAMP_ITERS}"
-echo "  shape_loss=${SHAPE_LOSS_MODE} margin=${SHAPE_MARGIN} start_conf=${SHAPE_START_CONF} ramp_once=${SHAPE_RAMP_ONCE}"
+if [[ "${SHAPE_LOSS_MODE}" == "composition_margin" ]]; then
+    echo "  shape_loss=${SHAPE_LOSS_MODE} part_gap=${SHAPE_PART_GAP} broken_gap=${SHAPE_BROKEN_GAP} start_conf=${SHAPE_START_CONF} ramp_once=${SHAPE_RAMP_ONCE}"
+else
+    echo "  shape_loss=${SHAPE_LOSS_MODE} margin=${SHAPE_MARGIN} start_conf=${SHAPE_START_CONF} ramp_once=${SHAPE_RAMP_ONCE}"
+fi
 echo "  shape_cam_foreground=mass${SHAPE_CAM_MASS} patches=[${SHAPE_CAM_MIN_PATCHES},${SHAPE_CAM_MAX_PATCHES}]"
 echo "  shape_lowpass_size=${SHAPE_LOWPASS_SIZE}"
 echo "  shape_lowpass_sizes=${SHAPE_LOWPASS_SIZES}"
 echo "  shape_controlled=grid${SHAPE_GRID_SIZE} pos_margin=${SHAPE_MARGIN} neg_margin=${SHAPE_NEGATIVE_MARGIN}"
+echo "  shape_composition=grid${SHAPE_GRID_SIZE} part_gap=${SHAPE_PART_GAP} broken_gap=${SHAPE_BROKEN_GAP}"
 echo "  bilateral=kernel${SHAPE_BILATERAL_KERNEL} sigma_color/space=${SHAPE_BILATERAL_SIGMA_COLOR}/${SHAPE_BILATERAL_SIGMA_SPACE}"
-echo "  blob_foreground=${USE_BLOB_FOREGROUND} lock_stage=${BLOB_LOCK_STAGE} threshold/temp/dilate=${BLOB_THRESHOLD}/${BLOB_TEMPERATURE}/${BLOB_DILATION}"
-echo "  blob_grad_outside=${BLOB_OUTSIDE_GRAD_SCALE} bg_amp/grid/mode=${BLOB_BACKGROUND_AMPLITUDE}/${BLOB_BACKGROUND_GRID}/${BLOB_BACKGROUND_MODE} erase_min_mask=${BLOB_ERASE_MIN_MASK}"
-echo "  blob_bn_refine=iters${BLOB_BN_REFINE_ITERS} lr=${BLOB_BN_REFINE_LR} target=${BLOB_BN_REFINE_TARGET} tv/l2=${BLOB_BN_REFINE_TV}/${BLOB_BN_REFINE_L2} margin=${BLOB_BN_REFINE_CLASS_MARGIN}"
 echo "  cam_entropy_min_stage=${CAM_ENTROPY_MIN_STAGE} warmup=${CAM_ENTROPY_WARMUP_ITERS} ramp=${CAM_ENTROPY_RAMP_ITERS}"
 echo "  cam_area=${L_CAM_AREA}/A[${CAM_AREA_MIN},${CAM_AREA_MAX}] threshold=${CAM_AREA_THRESHOLD} temperature=${CAM_AREA_TEMPERATURE}"
 echo "  cam_area_min_stage=${CAM_AREA_MIN_STAGE} warmup=${CAM_AREA_WARMUP_ITERS} ramp=${CAM_AREA_RAMP_ITERS} ramp_once=1"
@@ -312,19 +287,6 @@ fi
 SOFT_CAM_ARGS=()
 if [[ "${SOFT_CAM_EDGE}" == "1" ]]; then
     SOFT_CAM_ARGS+=(--use_soft_cam_edge)
-fi
-
-BLOB_FOREGROUND_ARGS=()
-if [[ "${USE_BLOB_FOREGROUND}" == "1" ]]; then
-    BLOB_FOREGROUND_ARGS+=(--use_blob_foreground)
-fi
-
-FINAL_LATENT_ARGS=()
-if [[ "${ALLOW_FINAL_LATENT_UPSAMPLE}" == "1" ]]; then
-    FINAL_LATENT_ARGS+=(--allow_final_latent_upsample)
-elif [[ "${ALLOW_FINAL_LATENT_UPSAMPLE}" != "0" ]]; then
-    echo "ALLOW_FINAL_LATENT_UPSAMPLE은 0 또는 1이어야 합니다." >&2
-    exit 2
 fi
 
 BALANCED_LABEL_ARGS=()
@@ -356,8 +318,7 @@ CUDA_VISIBLE_DEVICES="${GPU}" python -u shapeq_adaptive_erase.py \
     --seed "${SEED}" --lr "${LR}" \
     --bn_patience "${BN_PATIENCE}" \
     --resolutions "${STAGES_RES}" --iters_per_stage "${STAGES_ITERS}" \
-    --stage_transition_noise "${STAGE_TRANSITION_NOISE}" \
-    ${FINAL_LATENT_ARGS[@]+"${FINAL_LATENT_ARGS[@]}"} \
+    --stage_transition_noise 0.02 \
     --lambda_onehot "${L_ONEHOT}" --lambda_bn "${L_BN}" --lambda_tv "${L_TV}" \
     --lambda_l2 "${L_L2}" --lambda_edge "${L_EDGE}" --lambda_shape "${L_SHAPE}" \
     --edge_loss_mode "${EDGE_MODE}" \
@@ -383,26 +344,6 @@ CUDA_VISIBLE_DEVICES="${GPU}" python -u shapeq_adaptive_erase.py \
     --cam_area_warmup_iters "${CAM_AREA_WARMUP_ITERS}" \
     --cam_area_ramp_iters "${CAM_AREA_RAMP_ITERS}" \
     ${CAM_ANCHOR_ARGS[@]+"${CAM_ANCHOR_ARGS[@]}"} \
-    ${BLOB_FOREGROUND_ARGS[@]+"${BLOB_FOREGROUND_ARGS[@]}"} \
-    --blob_lock_stage "${BLOB_LOCK_STAGE}" \
-    --blob_threshold "${BLOB_THRESHOLD}" \
-    --blob_temperature "${BLOB_TEMPERATURE}" \
-    --blob_dilation "${BLOB_DILATION}" \
-    --blob_outside_grad_scale "${BLOB_OUTSIDE_GRAD_SCALE}" \
-    --blob_background_amplitude "${BLOB_BACKGROUND_AMPLITUDE}" \
-    --blob_background_grid "${BLOB_BACKGROUND_GRID}" \
-    --blob_background_mode "${BLOB_BACKGROUND_MODE}" \
-    --blob_bn_refine_iters "${BLOB_BN_REFINE_ITERS}" \
-    --blob_bn_refine_lr "${BLOB_BN_REFINE_LR}" \
-    --blob_bn_refine_target "${BLOB_BN_REFINE_TARGET}" \
-    --blob_bn_refine_target_patience "${BLOB_BN_REFINE_TARGET_PATIENCE}" \
-    --blob_bn_refine_tv "${BLOB_BN_REFINE_TV}" \
-    --blob_bn_refine_l2 "${BLOB_BN_REFINE_L2}" \
-    --blob_bn_refine_class_margin "${BLOB_BN_REFINE_CLASS_MARGIN}" \
-    --blob_bn_refine_class_weight "${BLOB_BN_REFINE_CLASS_WEIGHT}" \
-    --blob_bn_refine_max_amplitude "${BLOB_BN_REFINE_MAX_AMPLITUDE}" \
-    --blob_bn_refine_log_interval "${BLOB_BN_REFINE_LOG_INTERVAL}" \
-    --blob_erase_min_mask "${BLOB_ERASE_MIN_MASK}" \
     --lambda_cam_compact "${L_CAM_COMPACT}" --patch_size "${PATCH}" \
     --shape_min_stage "${SHAPE_MIN_STAGE}" \
     --shape_warmup_iters "${SHAPE_WARMUP_ITERS}" \
@@ -418,6 +359,8 @@ CUDA_VISIBLE_DEVICES="${GPU}" python -u shapeq_adaptive_erase.py \
     --shape_lowpass_sizes "${SHAPE_LOWPASS_SIZES}" \
     --shape_negative_margin "${SHAPE_NEGATIVE_MARGIN}" \
     --shape_grid_size "${SHAPE_GRID_SIZE}" \
+    --shape_part_gap "${SHAPE_PART_GAP}" \
+    --shape_broken_gap "${SHAPE_BROKEN_GAP}" \
     --shape_bilateral_kernel_size "${SHAPE_BILATERAL_KERNEL}" \
     --shape_bilateral_sigma_color "${SHAPE_BILATERAL_SIGMA_COLOR}" \
     --shape_bilateral_sigma_space "${SHAPE_BILATERAL_SIGMA_SPACE}" \
@@ -439,15 +382,10 @@ echo ""
 echo "완료. 확인:"
 echo "  - 로그의 'AdvErase(...,hist=0:n0,1:n1,...)'로 샘플별 round 분포 확인"
 echo "  - ${OUT}/stageX_.../cam/ (camoverlay=erase전, erased_camoverlay=erase후, mask)"
-if [[ "${USE_BLOB_FOREGROUND}" == "1" ]]; then
-    echo "  - lock stage의 cam/blob_mask_locked.png와 blob_view_locked.png 확인"
-    echo "  - 이후 stage의 cam/blob_view_iter*.png 및 blob_camoverlay_iter*.png 확인"
-fi
 echo "  - 기존 mode: shape_foreground/shape_shuffle/shape_lowpass_iter*.png 확인"
-echo "  - cam/softcam_union_iter*.png와 로그 softA/bgR/bgL로 soft CAM 확인"
-echo "  - loss history의 blob_* 및 erase_rounds_* 컬럼 확인"
-if [[ "${BLOB_BN_REFINE_ITERS}" != "0" ]]; then
-    echo "  - ${OUT}/bn_refinement/before_grid_batch0000.png"
-    echo "  - ${OUT}/bn_refinement/after_grid_batch0000.png"
-    echo "  - ${OUT}/bn_refinement/bn_refinement_summary_batch0000.txt"
+if [[ "${STRUCTURAL_PRESET}" == "5" ]]; then
+    echo "  - composition view: cam/shape_part_iter*.png, shape_broken_iter*.png"
+    echo "  - composition metric: whole/part/broken, part_gap/broken_gap, joint_sat"
 fi
+echo "  - cam/softcam_union_iter*.png와 로그 softA/bgR/bgL로 soft CAM 확인"
+echo "  - loss history의 erase_rounds_* 컬럼 확인"
