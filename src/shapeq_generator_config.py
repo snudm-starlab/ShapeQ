@@ -97,6 +97,11 @@ def parse_args():
                         help='Comma-separated iters per stage, e.g. "1500,1500,2500". '
                              '미지정 시 dataset default 사용.')
     parser.add_argument('--stage_transition_noise', type=float, default=0.02)
+    parser.add_argument(
+        '--allow_final_latent_upsample', action='store_true',
+        help='Allow the final latent resolution to stay below img_size. '
+             'The generator still bilinearly renders it at img_size; this is '
+             'intended for low-resolution bottleneck diagnostics.')
 
     # 최적화
     parser.add_argument('--lr', type=float, default=0.01)
@@ -191,9 +196,16 @@ def parse_args():
         parser.error(
             f"--resolutions must have at least 2 stages, got {len(args.resolutions)}"
         )
-    if args.resolutions[-1] != args.img_size:
+    if (args.resolutions[-1] != args.img_size
+            and not args.allow_final_latent_upsample):
         parser.error(
             f"Last stage resolution {args.resolutions[-1]} must equal "
+            f"--img_size {args.img_size}; use --allow_final_latent_upsample "
+            "only for an intentional low-resolution bottleneck"
+        )
+    if args.resolutions[-1] > args.img_size:
+        parser.error(
+            f"Final latent resolution {args.resolutions[-1]} must not exceed "
             f"--img_size {args.img_size}"
         )
     for i in range(1, len(args.resolutions)):

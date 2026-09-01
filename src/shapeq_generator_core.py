@@ -787,6 +787,10 @@ class CoarseToFineGenerator:
         """Stage transition 직전 subclass가 상태를 고정할 수 있는 hook."""
         return None
 
+    def _on_optimization_end(self, latent, labels, batch_idx):
+        """최종 저장 직전 subclass가 선택적 후처리를 수행하는 hook."""
+        return None
+
     def optimize(self, batch_idx=0):
         """
         Coarse-to-Fine 최적화 루프.
@@ -983,6 +987,11 @@ class CoarseToFineGenerator:
                         'batch_idx': batch_idx,
                     }, out_path)
                     print(f"  [Stage 0 Save] {out_path}")
+
+        # 일반 생성 단계가 끝난 후에만 실행되는 선택적 hook.
+        # 기본 생성기에서는 no-op이며, subclass가 최종 저장 view의
+        # 보정(calibration) 등을 구현할 때 사용한다.
+        self._on_optimization_end(latent, labels, batch_idx)
 
         total_elapsed = time.time() - total_start_time
         print(f"\n{'=' * 70}")

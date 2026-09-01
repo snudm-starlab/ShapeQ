@@ -128,6 +128,13 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
         super()._set_seed(seed)
         self._blob_background_gen = torch.Generator(device=self.device)
         self._blob_background_gen.manual_seed(seed + 50021)
+        if getattr(self.args, 'blob_background_mode', 'dynamic') == 'fixed':
+            template = torch.empty(
+                self.args.batch_size, 3,
+                self.args.img_size, self.args.img_size,
+                device=self.device)
+            self._fixed_blob_background = self._sample_blob_background(
+                template)
 
     def _create_labels(self, batch_idx):
         """Return a deterministic, globally balanced label batch when enabled."""
@@ -185,6 +192,7 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
         """배치마다 Stage-0 CAM에서 다시 foreground 후보를 고정한다."""
         self._foreground_blob_mask = None
         self._foreground_blob_lock_stage = None
+        self._fixed_blob_background = None
         self._last_blob_class_view = None
         self._last_blob_area = 0.0
         self._last_blob_grad_inside = 0.0
@@ -280,8 +288,8 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
                 padding=dilation // 2)
         return soft.clamp(0.0, 1.0).detach()
 
-    def _make_blob_background(self, images):
-        """고정 경계가 shortcut이 되지 않도록 매번 저주파 배경을 만든다."""
+    def _sample_blob_background(self, images):
+        """Class-independent 저주파 배경 tensor를 한 번 샘플링한다."""
         batch, channels, height, width = images.shape
         grid = int(getattr(self.args, 'blob_background_grid', 7))
         amplitude = float(getattr(
@@ -304,17 +312,46 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
                 device=images.device, dtype=images.dtype)
         return background.detach()
 
-    def _make_blob_foreground_view(self, images, record=False):
-        """Blob 내부만 원본을 보이고 외부는 매번 바뀌는 중립 배경으로 교체."""
+    def _make_blob_background(self, images, sample_indices=None):
+        """fixed면 배치당 한 번 생성한 배경, dynamic이면 새 배경을 반환."""
+        mode = getattr(self.args, 'blob_background_mode', 'dynamic')
+        if mode == 'dynamic':
+            return self._sample_blob_background(images)
+
+        if self._fixed_blob_background is None:
+            if sample_indices is None:
+                template = images
+            else:
+                template = images.new_empty(
+                    self.args.batch_size, images.shape[1],
+                    images.shape[2], images.shape[3])
+            self._fixed_blob_background = self._sample_blob_background(
+                template)
+
+        background = self._fixed_blob_background.to(
+            device=images.device, dtype=images.dtype)
+        if sample_indices is not None:
+            background = background.index_select(0, sample_indices)
+        elif background.shape[0] != images.shape[0]:
+            raise ValueError(
+                'fixed blob background requires full batch or sample_indices')
+        return background
+
+    def _make_blob_foreground_view(
+            self, images, record=False, sample_indices=None):
+        """Blob 내부만 원본을 보이고 외부는 선택한 중립 배경으로 교체."""
         if not self._blob_foreground_active():
             return images
         mask = self._foreground_blob_mask.to(
             device=images.device, dtype=images.dtype)
+        if sample_indices is not None:
+            mask = mask.index_select(0, sample_indices)
         if mask.shape[-2:] != images.shape[-2:]:
             mask = F.interpolate(
                 mask, size=images.shape[-2:],
                 mode='bilinear', align_corners=False)
-        background = self._make_blob_background(images)
+        background = self._make_blob_background(
+            images, sample_indices=sample_indices)
         foreground_view = mask * images + (1.0 - mask) * background
         if record:
             self._last_blob_class_view = foreground_view.detach()
@@ -326,6 +363,283 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
         if self._blob_foreground_active():
             return self._make_blob_foreground_view(image, record=True)
         return image
+
+    @staticmethod
+    def _target_logit_margin(logits, labels):
+        """Target logit - strongest non-target logit, per sample."""
+        target = logits.gather(1, labels.view(-1, 1)).squeeze(1)
+        target_mask = F.one_hot(
+            labels, num_classes=logits.shape[1]).to(dtype=torch.bool)
+        strongest_other = logits.masked_fill(
+            target_mask, float('-inf')).max(dim=1).values
+        return target - strongest_other
+
+    def _blob_bn_refine_view(self, foreground, mask, background_lowres):
+        """Compose the frozen foreground with a trainable low-res background."""
+        background = F.interpolate(
+            background_lowres,
+            size=foreground.shape[-2:],
+            mode='bilinear',
+            align_corners=False,
+        )
+        return mask * foreground + (1.0 - mask) * background, background
+
+    def _clamp_blob_bn_background_(self, background_lowres):
+        """Keep the learned neutral background inside a pixel-space amplitude."""
+        max_amplitude = float(getattr(
+            self.args, 'blob_bn_refine_max_amplitude', 0.25))
+        with torch.no_grad():
+            if self.args.no_input_normalize:
+                limit = max_amplitude * float(self.args.tanh_scale)
+                background_lowres.clamp_(-limit, limit)
+            else:
+                limit = max_amplitude / self.norm_std.to(
+                    device=background_lowres.device,
+                    dtype=background_lowres.dtype)
+                limit = limit.view(1, -1, 1, 1)
+                background_lowres.copy_(torch.maximum(
+                    torch.minimum(background_lowres, limit), -limit))
+
+    def _save_blob_bn_refine_grid(
+            self, view, background, batch_idx, filename_prefix):
+        out_dir = os.path.join(self.args.output_dir, 'bn_refinement')
+        os.makedirs(out_dir, exist_ok=True)
+        save_image(
+            self._normalize_for_save(view.detach()),
+            os.path.join(
+                out_dir,
+                f'{filename_prefix}_grid_batch{batch_idx:04d}.png'),
+            nrow=8,
+            padding=2,
+        )
+        save_image(
+            self._normalize_for_save(background.detach()),
+            os.path.join(
+                out_dir,
+                f'{filename_prefix}_background_batch{batch_idx:04d}.png'),
+            nrow=8,
+            padding=2,
+        )
+
+    def _refine_blob_background_bn(self, latent, labels, batch_idx):
+        """Optimize only the fixed low-frequency background for BN matching.
+
+        The final foreground image and locked blob mask are detached.  A class
+        margin hinge is inactive while the synthesized class remains safe and
+        only prevents BN refinement from changing the teacher decision.
+        """
+        args = self.args
+        num_iters = int(getattr(args, 'blob_bn_refine_iters', 0))
+        if num_iters <= 0:
+            return
+        if not self._blob_foreground_active():
+            raise RuntimeError(
+                'blob BN refinement requires an active locked foreground blob')
+        if getattr(args, 'blob_background_mode', 'dynamic') != 'fixed':
+            raise RuntimeError(
+                'blob BN refinement requires --blob_background_mode fixed')
+
+        foreground = self._latent_to_image(latent).detach()
+        mask = self._foreground_blob_mask.to(
+            device=foreground.device, dtype=foreground.dtype)
+        if mask.shape[-2:] != foreground.shape[-2:]:
+            mask = F.interpolate(
+                mask, size=foreground.shape[-2:],
+                mode='bilinear', align_corners=False)
+        mask = mask.detach()
+
+        fixed_background = self._make_blob_background(foreground).detach()
+        grid = int(args.blob_background_grid)
+        initial_lowres = F.interpolate(
+            fixed_background,
+            size=(grid, grid),
+            mode='area',
+        ).detach()
+        background_lowres = nn.Parameter(initial_lowres.clone())
+        optimizer = torch.optim.Adam(
+            [background_lowres], lr=float(args.blob_bn_refine_lr))
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+            optimizer,
+            T_max=num_iters,
+            eta_min=float(args.blob_bn_refine_lr) * 0.01,
+        )
+
+        # "before" is the exact fixed background used by the completed main
+        # stages.  The trainable 7x7 tensor is only an initialization for the
+        # refinement and its down/up-sampling approximation is not used as the
+        # baseline metric.
+        with torch.no_grad():
+            before_background = fixed_background
+            before_view = (
+                mask * foreground + (1.0 - mask) * before_background)
+            self.bn_matcher.clear()
+            before_logits = self.teacher_model(before_view)
+            before_bn = self.bn_matcher.compute_loss().squeeze().item()
+            before_margins = self._target_logit_margin(
+                before_logits, labels)
+            before_accuracy = (
+                before_logits.argmax(dim=1) == labels).float().mean().item()
+            self._cam_features = None
+            self.bn_matcher.clear()
+            self._save_blob_bn_refine_grid(
+                before_view, before_background, batch_idx, 'before')
+
+        history = []
+        target_streak = 0
+        completed_iters = 0
+        log_interval = int(args.blob_bn_refine_log_interval)
+        print(f"\n{'=' * 70}")
+        print('  Blob background BN refinement')
+        print(f'  iterations={num_iters} lr={args.blob_bn_refine_lr} '
+              f'target={args.blob_bn_refine_target}')
+        print(f'  background={grid}x{grid}, foreground/mask=frozen, '
+              f'class_margin_floor={args.blob_bn_refine_class_margin}')
+        print(f"{'=' * 70}\n")
+
+        for iteration in range(num_iters):
+            optimizer.zero_grad()
+            self.bn_matcher.clear()
+            view, background = self._blob_bn_refine_view(
+                foreground, mask, background_lowres)
+            logits = self.teacher_model(view)
+            bn_loss = self.bn_matcher.compute_loss().squeeze()
+            margins = self._target_logit_margin(logits, labels)
+            class_guard = F.relu(
+                float(args.blob_bn_refine_class_margin) - margins).mean()
+
+            diff_h = (background_lowres[:, :, 1:, :]
+                      - background_lowres[:, :, :-1, :]).abs().mean()
+            diff_w = (background_lowres[:, :, :, 1:]
+                      - background_lowres[:, :, :, :-1]).abs().mean()
+            background_tv = diff_h + diff_w
+            background_delta = (
+                background_lowres - initial_lowres).pow(2).mean()
+            total = (
+                bn_loss
+                + float(args.blob_bn_refine_tv) * background_tv
+                + float(args.blob_bn_refine_l2) * background_delta
+                + float(args.blob_bn_refine_class_weight) * class_guard
+            )
+            total.backward()
+            grad_norm = background_lowres.grad.detach().norm().item()
+            optimizer.step()
+            self._clamp_blob_bn_background_(background_lowres)
+            scheduler.step()
+            self._cam_features = None
+
+            with torch.no_grad():
+                accuracy = (logits.argmax(dim=1) == labels).float().mean()
+                margin_mean = margins.mean()
+                margin_min = margins.min()
+                pixel_amplitude = (
+                    background * self.norm_std.to(
+                        device=background.device,
+                        dtype=background.dtype)
+                    if not args.no_input_normalize else background
+                ).abs().max()
+
+            metric = {
+                'iteration': iteration,
+                'total': total.detach().item(),
+                'bn': bn_loss.detach().item(),
+                'background_tv': background_tv.detach().item(),
+                'background_delta': background_delta.detach().item(),
+                'class_guard': class_guard.detach().item(),
+                'margin_mean': margin_mean.item(),
+                'margin_min': margin_min.item(),
+                'accuracy': accuracy.item(),
+                'pixel_amplitude': pixel_amplitude.item(),
+                'grad': grad_norm,
+            }
+            history.append(metric)
+            completed_iters = iteration + 1
+
+            target_safe = (
+                metric['bn'] <= float(args.blob_bn_refine_target)
+                and metric['margin_min']
+                >= float(args.blob_bn_refine_class_margin)
+                and metric['accuracy'] == 1.0
+            )
+            target_streak = target_streak + 1 if target_safe else 0
+
+            if (iteration % log_interval == 0
+                    or iteration == num_iters - 1):
+                print(
+                    f"[BN Refine {iteration:05d}] Total: {metric['total']:.4f} "
+                    f"| BN: {metric['bn']:.4f} "
+                    f"| TV: {metric['background_tv']:.4f} "
+                    f"| Delta: {metric['background_delta']:.4f} "
+                    f"| Guard: {metric['class_guard']:.4f} "
+                    f"| Margin(mean/min): {metric['margin_mean']:.3f}/"
+                    f"{metric['margin_min']:.3f} "
+                    f"| Acc: {100.0 * metric['accuracy']:.1f}% "
+                    f"| BgAmp: {metric['pixel_amplitude']:.3f} "
+                    f"| Grad: {metric['grad']:.6f}"
+                )
+
+            if target_streak >= int(args.blob_bn_refine_target_patience):
+                print(
+                    f"  [BN Refine Stop] BN <= {args.blob_bn_refine_target} "
+                    f"and class margin safe for {target_streak} iterations")
+                break
+
+        with torch.no_grad():
+            after_view, after_background = self._blob_bn_refine_view(
+                foreground, mask, background_lowres)
+            self._fixed_blob_background = after_background.detach()
+            self._save_blob_bn_refine_grid(
+                after_view, after_background, batch_idx, 'after')
+
+            self.bn_matcher.clear()
+            final_logits = self.teacher_model(after_view)
+            final_bn = self.bn_matcher.compute_loss().squeeze().item()
+            final_margins = self._target_logit_margin(
+                final_logits, labels)
+            final_accuracy = (
+                final_logits.argmax(dim=1) == labels).float().mean().item()
+            self._cam_features = None
+            self.bn_matcher.clear()
+
+        out_dir = os.path.join(args.output_dir, 'bn_refinement')
+        history_path = os.path.join(
+            out_dir, f'bn_refinement_batch{batch_idx:04d}.txt')
+        with open(history_path, 'w') as f:
+            f.write(
+                'iteration\ttotal\tbn\tbackground_tv\tbackground_delta\t'
+                'class_guard\tmargin_mean\tmargin_min\taccuracy\t'
+                'pixel_amplitude\tgrad\n')
+            for metric in history:
+                f.write(
+                    f"{metric['iteration']}\t{metric['total']:.6f}\t"
+                    f"{metric['bn']:.6f}\t"
+                    f"{metric['background_tv']:.6f}\t"
+                    f"{metric['background_delta']:.6f}\t"
+                    f"{metric['class_guard']:.6f}\t"
+                    f"{metric['margin_mean']:.6f}\t"
+                    f"{metric['margin_min']:.6f}\t"
+                    f"{metric['accuracy']:.6f}\t"
+                    f"{metric['pixel_amplitude']:.6f}\t"
+                    f"{metric['grad']:.6f}\n")
+        summary_path = os.path.join(
+            out_dir, f'bn_refinement_summary_batch{batch_idx:04d}.txt')
+        with open(summary_path, 'w') as f:
+            f.write(f"before_bn\t{before_bn:.6f}\n")
+            f.write(f"after_bn\t{final_bn:.6f}\n")
+            f.write(f"before_accuracy\t{before_accuracy:.6f}\n")
+            f.write(f"after_accuracy\t{final_accuracy:.6f}\n")
+            f.write(
+                f"before_margin_min\t{before_margins.min().item():.6f}\n")
+            f.write(
+                f"after_margin_min\t{final_margins.min().item():.6f}\n")
+            f.write(f"completed_iters\t{completed_iters}\n")
+        print(f'  -> BN refinement {completed_iters} iter, history: {history_path}')
+        print(
+            f"  -> BN before/after: {before_bn:.4f}/{final_bn:.4f}, "
+            f"Acc before/after: {100.0 * before_accuracy:.1f}%/"
+            f"{100.0 * final_accuracy:.1f}%")
+
+    def _on_optimization_end(self, latent, labels, batch_idx):
+        self._refine_blob_background_bn(latent, labels, batch_idx)
 
     def _lock_foreground_blob(self, latent, labels, stage_idx, resolution):
         """현재 clean CAM에서 foreground가 될 후보 영역을 한 번만 고정한다."""
@@ -366,6 +680,7 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
         print(
             f"  [Blob Foreground] stage {stage_idx} 종료 CAM component 고정: "
             f"soft_area={self._last_blob_area:.3f}, "
+            f"background={getattr(self.args, 'blob_background_mode', 'dynamic')}, "
             f"outside_grad_scale={float(getattr(self.args, 'blob_outside_grad_scale', 0.1)):.3f}")
 
     def _on_stage_end(self, latent, labels, stage_idx, resolution):
@@ -1290,7 +1605,8 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
                 previous_bn_enabled = self.bn_matcher.enabled
                 self.bn_matcher.enabled = False
                 if blob_mode:
-                    fill = self._make_blob_background(image2)
+                    fill = self._make_blob_background(
+                        image2, sample_indices=active_idx)
                 else:
                     fill = image2.detach().mean(dim=[2, 3], keepdim=True)
                 probe = (image2.detach() * (1 - active_erased_mask)
@@ -1371,7 +1687,8 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
 
             # ---- erased 이미지 (grad 는 안 지운 픽셀로만) → bounded loss ----
             if blob_mode:
-                fill = self._make_blob_background(image2)
+                fill = self._make_blob_background(
+                    image2, sample_indices=active_idx)
             else:
                 fill = image2.detach().mean(dim=[2, 3], keepdim=True)
             erased_image = image2 * (1 - updated_mask) + fill * updated_mask
@@ -1957,6 +2274,7 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
                 blob_str = (
                     f"Blob(active={int(blob_active)},"
                     f"area={self._last_blob_area:.3f},"
+                    f"bg={getattr(args, 'blob_background_mode', 'dynamic')},"
                     f"grad_in={self._last_blob_grad_inside:.2e},"
                     f"grad_out={self._last_blob_grad_outside:.2e},"
                     f"ratio={self._last_blob_grad_ratio:.1f}): | "
@@ -2272,6 +2590,32 @@ def parse_args():
                     help='class view 바깥 저주파 배경의 pixel-space 진폭')
     ap.add_argument('--blob_background_grid', type=int, default=7,
                     help='class view 바깥 저주파 배경 noise grid 크기')
+    ap.add_argument('--blob_background_mode', choices=['fixed', 'dynamic'],
+                    default='dynamic',
+                    help='fixed=배치당 한 배경을 끝까지 재사용, '
+                         'dynamic=매 view마다 새 배경 생성')
+    ap.add_argument('--blob_bn_refine_iters', type=int, default=0,
+                    help='최종 stage 후 foreground를 고정하고 저해상도 '
+                         'fixed background만 BN loss로 보정할 iteration 수; '
+                         '0이면 비활성')
+    ap.add_argument('--blob_bn_refine_lr', type=float, default=0.01,
+                    help='background-only BN refinement learning rate')
+    ap.add_argument('--blob_bn_refine_target', type=float, default=0.10,
+                    help='BN refinement early-stop target')
+    ap.add_argument('--blob_bn_refine_target_patience', type=int, default=20,
+                    help='BN target과 class margin을 연속 만족해야 하는 횟수')
+    ap.add_argument('--blob_bn_refine_tv', type=float, default=0.05,
+                    help='저해상도 background TV 가중치')
+    ap.add_argument('--blob_bn_refine_l2', type=float, default=0.05,
+                    help='초기 fixed background 대비 변화량 가중치')
+    ap.add_argument('--blob_bn_refine_class_margin', type=float, default=1.0,
+                    help='BN refinement 중 보존할 최소 target logit margin')
+    ap.add_argument('--blob_bn_refine_class_weight', type=float, default=1.0,
+                    help='class-margin safety hinge 가중치')
+    ap.add_argument('--blob_bn_refine_max_amplitude', type=float, default=0.25,
+                    help='중립색 기준 배경의 최대 pixel-space 진폭')
+    ap.add_argument('--blob_bn_refine_log_interval', type=int, default=10,
+                    help='BN refinement 로그 주기')
     ap.add_argument('--blob_erase_min_mask', type=float, default=0.50,
                     help='erase 후보로 인정할 고정 soft-blob mask 최솟값')
     adaptive_ns, remaining = ap.parse_known_args()
@@ -2385,6 +2729,29 @@ def parse_args():
         raise ValueError('--blob_background_amplitude must be non-negative')
     if args.blob_background_grid < 2:
         raise ValueError('--blob_background_grid must be at least 2')
+    if args.blob_bn_refine_iters < 0:
+        raise ValueError('--blob_bn_refine_iters must be non-negative')
+    if args.blob_bn_refine_iters > 0:
+        if not args.use_blob_foreground:
+            raise ValueError(
+                '--blob_bn_refine_iters requires --use_blob_foreground')
+        if args.blob_background_mode != 'fixed':
+            raise ValueError(
+                '--blob_bn_refine_iters requires --blob_background_mode fixed')
+    if args.blob_bn_refine_lr <= 0:
+        raise ValueError('--blob_bn_refine_lr must be positive')
+    if args.blob_bn_refine_target <= 0:
+        raise ValueError('--blob_bn_refine_target must be positive')
+    if args.blob_bn_refine_target_patience < 1:
+        raise ValueError('--blob_bn_refine_target_patience must be at least 1')
+    if min(args.blob_bn_refine_tv,
+           args.blob_bn_refine_l2,
+           args.blob_bn_refine_class_weight) < 0:
+        raise ValueError('blob BN refinement weights must be non-negative')
+    if args.blob_bn_refine_max_amplitude <= 0:
+        raise ValueError('--blob_bn_refine_max_amplitude must be positive')
+    if args.blob_bn_refine_log_interval < 1:
+        raise ValueError('--blob_bn_refine_log_interval must be at least 1')
     if not 0 <= args.blob_erase_min_mask <= 1:
         raise ValueError('--blob_erase_min_mask must be in [0, 1]')
     return args
@@ -2456,7 +2823,12 @@ def main():
     print(f"  blob_outside_grad={args.blob_outside_grad_scale}  "
           f"background_amp/grid={args.blob_background_amplitude}/"
           f"{args.blob_background_grid}  "
+          f"background_mode={args.blob_background_mode}  "
           f"erase_min_mask={args.blob_erase_min_mask}")
+    print(f"  blob_bn_refine=iters{args.blob_bn_refine_iters} "
+          f"lr={args.blob_bn_refine_lr} target={args.blob_bn_refine_target} "
+          f"tv/l2={args.blob_bn_refine_tv}/{args.blob_bn_refine_l2} "
+          f"margin={args.blob_bn_refine_class_margin}")
     print(f"  총 {args.total_images}장 생성 예정 "
           f"({num_batches} global batches x {args.batch_size}); "
           f"이 process는 batch [{batch_start}, {batch_end}) 처리")
