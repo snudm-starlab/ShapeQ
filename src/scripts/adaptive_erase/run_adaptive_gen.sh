@@ -65,11 +65,21 @@ CAM_ENTROPY_RAMP_ITERS="${CAM_ENTROPY_RAMP_ITERS:-500}"
 L_CAM_AREA="${L_CAM_AREA:-0.5}"
 CAM_AREA_MIN="${CAM_AREA_MIN:-0.30}"
 CAM_AREA_MAX="${CAM_AREA_MAX:-0.40}"
+CAM_AREA_START_MIN="${CAM_AREA_START_MIN:-${CAM_AREA_MIN}}"
+CAM_AREA_START_MAX="${CAM_AREA_START_MAX:-${CAM_AREA_MAX}}"
 CAM_AREA_THRESHOLD="${CAM_AREA_THRESHOLD:-0.5}"
 CAM_AREA_TEMPERATURE="${CAM_AREA_TEMPERATURE:-0.1}"
 CAM_AREA_MIN_STAGE="${CAM_AREA_MIN_STAGE:-0}"
 CAM_AREA_WARMUP_ITERS="${CAM_AREA_WARMUP_ITERS:-500}"
 CAM_AREA_RAMP_ITERS="${CAM_AREA_RAMP_ITERS:-1000}"
+CAM_AREA_TARGET_RAMP_ITERS="${CAM_AREA_TARGET_RAMP_ITERS:-0}"
+CAM_PHASE_AUTO_STOP="${CAM_PHASE_AUTO_STOP:-0}"
+CAM_PHASE_STOP_MIN_STAGE="${CAM_PHASE_STOP_MIN_STAGE:--1}"
+CAM_PHASE_STABILITY_WINDOW="${CAM_PHASE_STABILITY_WINDOW:-300}"
+CAM_PHASE_AREA_LOSS_THRESHOLD="${CAM_PHASE_AREA_LOSS_THRESHOLD:-0.0005}"
+CAM_PHASE_IN_BAND_RATIO="${CAM_PHASE_IN_BAND_RATIO:-0.90}"
+CAM_PHASE_ONEHOT_THRESHOLD="${CAM_PHASE_ONEHOT_THRESHOLD:-0.01}"
+CAM_PHASE_LCC_RATIO="${CAM_PHASE_LCC_RATIO:-0.0}"
 USE_CAM_ANCHOR_GRID="${USE_CAM_ANCHOR_GRID:-1}"
 # local shape 레버 (이전엔 인자 자체가 없어 엔진 기본값 0.5/4 가 숨어있었음)
 L_CAM_COMPACT="${L_CAM_COMPACT:-0.1}"   # 과도한 CAM collapse를 피하도록 완화
@@ -107,7 +117,7 @@ ERASE_MIN_STAGE="${ERASE_MIN_STAGE:-1}"       # stage0(coarse 84) 배제
 ERASE_EVERY="${ERASE_EVERY:-1}"               # 시각화용 매 iter (비용 크면 ↑)
 
 # 재현 가능한 구조 실험 preset. preset 1/2/4는 이전 A/B 재현용이고,
-# preset 5는 whole-part composition 실험이다.
+# preset 5는 whole-part composition, preset 6은 CAM seed-grow-refine 실험이다.
 if [[ "${STRUCTURAL_PRESET}" == "1" ]]; then
     L_EDGE=0
     SOFT_CAM_EDGE=0
@@ -200,8 +210,31 @@ elif [[ "${STRUCTURAL_PRESET}" == "5" ]]; then
     L_ERASE=0
     CAM_AREA_WARMUP_ITERS=100
     CAM_AREA_RAMP_ITERS=400
+elif [[ "${STRUCTURAL_PRESET}" == "6" ]]; then
+    # CAM seed -> grow -> refine:
+    # Stage 0에서는 compactness만으로 seed를 만들고, Stage 1부터 area
+    # target band 자체를 seed band에서 최종 band로 이동시켜 확장한다.
+    # 마지막 stage에서 면적·분류·연결성이 안정되면 CAM-area와
+    # compactness를 함께 끄고 base objective로 refinement한다.
+    L_EDGE=0
+    SOFT_CAM_EDGE=0
+    L_SHAPE=0
+    L_ERASE=0
+    L_CAM=0
+    L_CAM_AREA=0.5
+    L_CAM_COMPACT=0.1
+    CAM_AREA_MIN_STAGE=1
+    CAM_AREA_WARMUP_ITERS=100
+    CAM_AREA_START_MIN=0.10
+    CAM_AREA_START_MAX=0.15
+    CAM_AREA_RAMP_ITERS=0
+    CAM_AREA_TARGET_RAMP_ITERS=1500
+    CAM_PHASE_AUTO_STOP=1
+    CAM_PHASE_STOP_MIN_STAGE=-1
+    CAM_PHASE_LCC_RATIO=0.80
+    USE_CAM_ANCHOR_GRID=0
 elif [[ "${STRUCTURAL_PRESET}" != "0" ]]; then
-    echo "STRUCTURAL_PRESET은 0, 1, 2, 4, 5 중 하나여야 합니다." >&2
+    echo "STRUCTURAL_PRESET은 0, 1, 2, 4, 5, 6 중 하나여야 합니다." >&2
     exit 2
 fi
 
@@ -271,7 +304,10 @@ echo "  shape_composition=grid${SHAPE_GRID_SIZE} part_gap=${SHAPE_PART_GAP} brok
 echo "  bilateral=kernel${SHAPE_BILATERAL_KERNEL} sigma_color/space=${SHAPE_BILATERAL_SIGMA_COLOR}/${SHAPE_BILATERAL_SIGMA_SPACE}"
 echo "  cam_entropy_min_stage=${CAM_ENTROPY_MIN_STAGE} warmup=${CAM_ENTROPY_WARMUP_ITERS} ramp=${CAM_ENTROPY_RAMP_ITERS}"
 echo "  cam_area=${L_CAM_AREA}/A[${CAM_AREA_MIN},${CAM_AREA_MAX}] threshold=${CAM_AREA_THRESHOLD} temperature=${CAM_AREA_TEMPERATURE}"
-echo "  cam_area_min_stage=${CAM_AREA_MIN_STAGE} warmup=${CAM_AREA_WARMUP_ITERS} ramp=${CAM_AREA_RAMP_ITERS} ramp_once=1"
+echo "  cam_area_min_stage=${CAM_AREA_MIN_STAGE} warmup=${CAM_AREA_WARMUP_ITERS} weight_ramp=${CAM_AREA_RAMP_ITERS} ramp_once=1"
+echo "  cam_area_target=[${CAM_AREA_START_MIN},${CAM_AREA_START_MAX}]->[${CAM_AREA_MIN},${CAM_AREA_MAX}] target_ramp=${CAM_AREA_TARGET_RAMP_ITERS}"
+echo "  cam_phase_auto_stop=${CAM_PHASE_AUTO_STOP} stop_min_stage=${CAM_PHASE_STOP_MIN_STAGE} window=${CAM_PHASE_STABILITY_WINDOW}"
+echo "  cam_phase_conditions=area_loss<=${CAM_PHASE_AREA_LOSS_THRESHOLD} in_band>=${CAM_PHASE_IN_BAND_RATIO} onehot<=${CAM_PHASE_ONEHOT_THRESHOLD} lcc>=${CAM_PHASE_LCC_RATIO}"
 echo "  cam_anchor_grid=${USE_CAM_ANCHOR_GRID} anchors=[1/3,1/2,2/3]^2 nearest-clean-centroid"
 echo "  k_max=${ERASE_K_MAX} conf_drop=${ERASE_CONF_DROP} conf_abs=${ERASE_CONF_ABS}"
 echo "  erase_loss=${ERASE_LOSS_MODE} margin=${ERASE_MARGIN}"
@@ -282,6 +318,11 @@ echo "=============================================================="
 CAM_ANCHOR_ARGS=()
 if [[ "${USE_CAM_ANCHOR_GRID}" == "1" ]]; then
     CAM_ANCHOR_ARGS+=(--use_cam_anchor_grid)
+fi
+
+CAM_PHASE_ARGS=()
+if [[ "${CAM_PHASE_AUTO_STOP}" == "1" ]]; then
+    CAM_PHASE_ARGS+=(--cam_phase_auto_stop)
 fi
 
 SOFT_CAM_ARGS=()
@@ -343,6 +384,16 @@ CUDA_VISIBLE_DEVICES="${GPU}" python -u shapeq_adaptive_erase.py \
     --cam_area_min_stage "${CAM_AREA_MIN_STAGE}" \
     --cam_area_warmup_iters "${CAM_AREA_WARMUP_ITERS}" \
     --cam_area_ramp_iters "${CAM_AREA_RAMP_ITERS}" \
+    --cam_area_start_min "${CAM_AREA_START_MIN}" \
+    --cam_area_start_max "${CAM_AREA_START_MAX}" \
+    --cam_area_target_ramp_iters "${CAM_AREA_TARGET_RAMP_ITERS}" \
+    ${CAM_PHASE_ARGS[@]+"${CAM_PHASE_ARGS[@]}"} \
+    --cam_phase_stop_min_stage "${CAM_PHASE_STOP_MIN_STAGE}" \
+    --cam_phase_stability_window "${CAM_PHASE_STABILITY_WINDOW}" \
+    --cam_phase_area_loss_threshold "${CAM_PHASE_AREA_LOSS_THRESHOLD}" \
+    --cam_phase_in_band_ratio "${CAM_PHASE_IN_BAND_RATIO}" \
+    --cam_phase_onehot_threshold "${CAM_PHASE_ONEHOT_THRESHOLD}" \
+    --cam_phase_lcc_ratio "${CAM_PHASE_LCC_RATIO}" \
     ${CAM_ANCHOR_ARGS[@]+"${CAM_ANCHOR_ARGS[@]}"} \
     --lambda_cam_compact "${L_CAM_COMPACT}" --patch_size "${PATCH}" \
     --shape_min_stage "${SHAPE_MIN_STAGE}" \

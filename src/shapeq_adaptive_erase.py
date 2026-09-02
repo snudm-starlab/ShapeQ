@@ -16,6 +16,7 @@ objective를 추가한다. 공통 생성 인자는 shapeq_generator_config에서
         --output_dir ./outputs/adaptive_erase/resnet18_cls281_seed0
 """
 import argparse
+from collections import deque
 import math
 import os
 import sys
@@ -82,6 +83,14 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
 
     def __init__(self, args):
         super().__init__(args)
+        if getattr(args, 'cam_phase_auto_stop', False):
+            if int(args.cam_area_min_stage) >= len(self.stages):
+                raise ValueError(
+                    '--cam_area_min_stage must select an existing grow stage')
+            stop_min_stage = int(args.cam_phase_stop_min_stage)
+            if stop_min_stage >= len(self.stages):
+                raise ValueError(
+                    '--cam_phase_stop_min_stage must select an existing stage')
         self._balanced_label_schedule = None
         self._last_shape_active = 0
         self._last_shape_margin = 0.0
@@ -110,6 +119,7 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
         self._last_erase_satisfied_ratio = 0.0
         self._reset_cam_anchor_state()
         self._reset_soft_cam_state()
+        self._reset_cam_phase_state()
 
     def _reset_cam_anchor_state(self):
         """배치마다 nearest-anchor 선택 상태를 초기화한다."""
@@ -121,12 +131,152 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
         self._last_cam_anchor_distance = 0.0
         self._last_cam_anchor_distance_max = 0.0
 
+    def _reset_cam_phase_state(self):
+        """배치별 seed-grow-refine CAM phase 상태를 초기화한다."""
+        window_size = max(
+            1, int(getattr(self.args, 'cam_phase_stability_window', 300)))
+        self._cam_refinement_active = False
+        self._cam_refinement_pending = None
+        self._cam_stability_stage = None
+        self._cam_stability_window = deque(maxlen=window_size)
+        self._last_cam_phase = 'legacy'
+        self._last_cam_constraints_active = 1
+        self._last_cam_area_applied_weight = 0.0
+        self._last_cam_area_violation = 0.0
+        self._last_cam_area_in_band_ratio = 0.0
+        self._last_cam_component_count = 0.0
+        self._last_cam_lcc_ratio = 0.0
+        self._last_cam_single_component_ratio = 0.0
+        self._last_cam_area_target_min = 0.0
+        self._last_cam_area_target_max = 0.0
+        self._last_cam_area_target_progress = 0.0
+        self._last_cam_phase_window_count = 0
+        self._last_cam_phase_window_area_loss = 0.0
+        self._last_cam_phase_window_in_band = 0.0
+        self._last_cam_phase_window_onehot = 0.0
+        self._last_cam_phase_window_lcc = 0.0
+
+    def _cam_phase_stop_min_stage(self):
+        """-1은 coarse 결과를 full-resolution 안정성으로 오인하지 않게 한다."""
+        configured = int(getattr(
+            self.args, 'cam_phase_stop_min_stage', -1))
+        if configured >= 0:
+            return configured
+        return len(self.stages) - 1
+
+    def _activate_pending_cam_refinement(self, stage_idx, iteration):
+        """직전 iteration에서 충족된 조건을 현재 iteration부터 적용한다."""
+        pending = self._cam_refinement_pending
+        if pending is None:
+            return
+        self._cam_refinement_pending = None
+        self._cam_refinement_active = True
+        print(
+            "\n  [CAM Phase] grow -> refine: CAM-area와 compactness를 OFF "
+            f"(Stage{stage_idx} Iter {iteration:05d}; "
+            f"window={pending['count']}, "
+            f"area_loss={pending['area_loss']:.6f}, "
+            f"in_band={pending['in_band']:.3f}, "
+            f"onehot={pending['onehot']:.6f}, "
+            f"lcc={pending['lcc']:.3f})"
+        )
+
+    def _update_cam_phase_stability(self, onehot_loss, stage_idx, iteration):
+        """최근 window가 안정 조건을 만족하면 다음 iteration의 refine을 예약한다.
+
+        CAM-area ramp가 끝나지 않은 구간과 coarse stage는 판정에서 제외한다.
+        stage 전환 시 CAM spatial resolution이 바뀔 수 있으므로 window를
+        초기화해 서로 다른 해상도의 통계를 섞지 않는다.
+        """
+        args = self.args
+        if (not getattr(args, 'cam_phase_auto_stop', False)
+                or self._cam_refinement_active
+                or self._cam_refinement_pending is not None):
+            return
+
+        if self._cam_stability_stage != stage_idx:
+            self._cam_stability_stage = stage_idx
+            self._cam_stability_window.clear()
+
+        eligible = (
+            stage_idx >= self._cam_phase_stop_min_stage()
+            and self._last_cam_area_applied_weight >= 1.0 - 1e-8
+            and self._last_cam_area_target_progress >= 1.0 - 1e-8
+        )
+        if not eligible:
+            self._cam_stability_window.clear()
+            self._last_cam_phase_window_count = 0
+            return
+
+        self._cam_stability_window.append((
+            float(self._last_cam_area_violation),
+            float(self._last_cam_area_in_band_ratio),
+            float(onehot_loss.detach().item()),
+            float(self._last_cam_lcc_ratio),
+        ))
+        count = len(self._cam_stability_window)
+        mean_area_loss = sum(value[0] for value in self._cam_stability_window) / count
+        mean_in_band = sum(value[1] for value in self._cam_stability_window) / count
+        mean_onehot = sum(value[2] for value in self._cam_stability_window) / count
+        mean_lcc = sum(value[3] for value in self._cam_stability_window) / count
+        self._last_cam_phase_window_count = count
+        self._last_cam_phase_window_area_loss = mean_area_loss
+        self._last_cam_phase_window_in_band = mean_in_band
+        self._last_cam_phase_window_onehot = mean_onehot
+        self._last_cam_phase_window_lcc = mean_lcc
+
+        required = int(getattr(args, 'cam_phase_stability_window', 300))
+        stable = (
+            count >= required
+            and mean_area_loss <= float(getattr(
+                args, 'cam_phase_area_loss_threshold', 5e-4))
+            and mean_in_band >= float(getattr(
+                args, 'cam_phase_in_band_ratio', 0.9))
+            and mean_onehot <= float(getattr(
+                args, 'cam_phase_onehot_threshold', 0.01))
+            and mean_lcc >= float(getattr(
+                args, 'cam_phase_lcc_ratio', 0.0))
+        )
+        if stable:
+            # 현재 iteration은 grow objective로 완결하고, 다음 iteration부터
+            # 두 CAM constraint를 함께 꺼 loss/metric 의미가 섞이지 않게 한다.
+            self._cam_refinement_pending = {
+                'stage': stage_idx,
+                'iteration': iteration,
+                'count': count,
+                'area_loss': mean_area_loss,
+                'in_band': mean_in_band,
+                'onehot': mean_onehot,
+                'lcc': mean_lcc,
+            }
+
     def optimize(self, batch_idx=0):
         # 같은 generator 인스턴스로 여러 batch를 생성하므로 이전 batch의
         # anchor가 다음 batch에 재사용되지 않도록 명시적으로 초기화한다.
         self._reset_cam_anchor_state()
         self._reset_soft_cam_state()
-        return super().optimize(batch_idx=batch_idx)
+        self._reset_cam_phase_state()
+        history = super().optimize(batch_idx=batch_idx)
+        if getattr(self.args, 'cam_phase_auto_stop', False):
+            if self._cam_refinement_active:
+                print("  [CAM Phase] refinement 전환 완료")
+            elif self._cam_refinement_pending is not None:
+                print(
+                    "  [CAM Phase] 안정 조건은 마지막 iteration에 충족됐지만 "
+                    "refinement iteration이 남지 않았습니다."
+                )
+            else:
+                print(
+                    "  [CAM Phase] 안정 조건 미충족: CAM constraints를 "
+                    "끝까지 유지했습니다. "
+                    f"last_window={self._last_cam_phase_window_count}/"
+                    f"{self.args.cam_phase_stability_window}, "
+                    f"area_loss={self._last_cam_phase_window_area_loss:.6f}, "
+                    f"in_band={self._last_cam_phase_window_in_band:.3f}, "
+                    f"onehot={self._last_cam_phase_window_onehot:.6f}, "
+                    f"lcc={self._last_cam_phase_window_lcc:.3f}"
+                )
+        return history
 
     def _create_labels(self, batch_idx):
         """Return a deterministic, globally balanced label batch when enabled."""
@@ -785,6 +935,55 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
         upper_loss = torch.clamp(entropy - max_entropy, min=0)
         return (lower_weight * lower_loss + upper_loss).mean()
 
+    @staticmethod
+    def _binary_cam_component_metrics(binary_mask):
+        """8-neighbor CAM component 통계를 반환한다.
+
+        CAM은 최대 7x7 수준이라 GPU flood-fill을 복잡하게 구성하기보다
+        detach된 작은 binary mask를 CPU에서 정확히 순회한다. 이 값은
+        diagnostic/phase gate에만 사용되고 gradient에는 참여하지 않는다.
+        """
+        masks = binary_mask.detach().to(device='cpu', dtype=torch.bool).numpy()
+        component_counts = []
+        largest_ratios = []
+        for mask in masks:
+            height, width = mask.shape
+            visited = np.zeros_like(mask, dtype=bool)
+            sizes = []
+            for y in range(height):
+                for x in range(width):
+                    if not mask[y, x] or visited[y, x]:
+                        continue
+                    stack = [(y, x)]
+                    visited[y, x] = True
+                    size = 0
+                    while stack:
+                        cy, cx = stack.pop()
+                        size += 1
+                        for dy in (-1, 0, 1):
+                            for dx in (-1, 0, 1):
+                                if dy == 0 and dx == 0:
+                                    continue
+                                ny, nx = cy + dy, cx + dx
+                                if (0 <= ny < height and 0 <= nx < width
+                                        and mask[ny, nx]
+                                        and not visited[ny, nx]):
+                                    visited[ny, nx] = True
+                                    stack.append((ny, nx))
+                    sizes.append(size)
+            active = int(mask.sum())
+            component_counts.append(len(sizes))
+            largest_ratios.append(
+                max(sizes) / active if active > 0 else 0.0)
+
+        counts = np.asarray(component_counts, dtype=np.float64)
+        lcc = np.asarray(largest_ratios, dtype=np.float64)
+        return (
+            float(counts.mean()),
+            float(lcc.mean()),
+            float((counts == 1).mean()),
+        )
+
     def compute_cam_area_band_loss(self, labels, stage_idx, iteration):
         """Soft CAM 면적을 이미지별 허용 범위 안에 유지한다.
 
@@ -812,13 +1011,36 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
         soft_mask = torch.sigmoid((cam_norm - threshold) / temperature)
         area_ratio = soft_mask.mean(dim=1)
 
-        area_min = float(getattr(self.args, 'cam_area_min', 0.3))
-        area_max = float(getattr(self.args, 'cam_area_max', 0.4))
-        area_loss = (torch.clamp(area_min - area_ratio, min=0)
-                     + torch.clamp(area_ratio - area_max, min=0))
+        final_area_min = float(getattr(self.args, 'cam_area_min', 0.3))
+        final_area_max = float(getattr(self.args, 'cam_area_max', 0.4))
+        start_area_min = getattr(self.args, 'cam_area_start_min', None)
+        start_area_max = getattr(self.args, 'cam_area_start_max', None)
+        start_area_min = (final_area_min if start_area_min is None
+                          else float(start_area_min))
+        start_area_max = (final_area_max if start_area_max is None
+                          else float(start_area_max))
 
         min_stage = int(getattr(self.args, 'cam_area_min_stage', 0))
         warmup_iters = int(getattr(self.args, 'cam_area_warmup_iters', 0))
+        target_ramp_iters = int(getattr(
+            self.args, 'cam_area_target_ramp_iters', 0))
+        if stage_idx < min_stage or (
+                stage_idx == min_stage and iteration < warmup_iters):
+            target_progress = 0.0
+        elif stage_idx > min_stage or target_ramp_iters <= 0:
+            target_progress = 1.0
+        else:
+            target_progress = min(
+                1.0,
+                max(0.0, (iteration - warmup_iters) / target_ramp_iters),
+            )
+        area_min = (start_area_min
+                    + target_progress * (final_area_min - start_area_min))
+        area_max = (start_area_max
+                    + target_progress * (final_area_max - start_area_max))
+        area_loss = (torch.clamp(area_min - area_ratio, min=0)
+                     + torch.clamp(area_ratio - area_max, min=0))
+
         ramp_iters = int(getattr(self.args, 'cam_area_ramp_iters', 0))
         # Warm-up/ramp는 CAM area를 처음 도입하는 stage에서 한 번만 수행한다.
         # 이후 고해상도 stage에서 weight를 다시 0으로 초기화하면, 이미 형성된
@@ -839,6 +1061,21 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
         self._last_cam_area = area_ratio.mean().item()
         self._last_cam_area_min = area_ratio.min().item()
         self._last_cam_area_max = area_ratio.max().item()
+        self._last_cam_area_violation = area_loss.mean().item()
+        self._last_cam_area_in_band_ratio = (
+            ((area_ratio >= area_min) & (area_ratio <= area_max))
+            .float().mean().item()
+        )
+        hard_mask = (
+            cam_norm.view(B, features.shape[-2], features.shape[-1])
+            >= threshold)
+        (self._last_cam_component_count,
+         self._last_cam_lcc_ratio,
+         self._last_cam_single_component_ratio) = (
+            self._binary_cam_component_metrics(hard_mask))
+        self._last_cam_area_target_min = area_min
+        self._last_cam_area_target_max = area_max
+        self._last_cam_area_target_progress = target_progress
         self._last_cam_area_weight = area_weight
         return area_weight * area_loss.mean()
 
@@ -1208,6 +1445,27 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
     def stage_update(self, latent, labels, optimizer, iteration,
                      stage_idx, resolution):
         args = self.args
+        self._activate_pending_cam_refinement(stage_idx, iteration)
+        auto_phase = bool(getattr(args, 'cam_phase_auto_stop', False))
+        cam_constraints_active = not (
+            auto_phase and self._cam_refinement_active)
+        self._last_cam_constraints_active = int(cam_constraints_active)
+        if not auto_phase:
+            self._last_cam_phase = 'legacy'
+        elif self._cam_refinement_active:
+            self._last_cam_phase = 'refine'
+        elif (
+            stage_idx < int(getattr(args, 'cam_area_min_stage', 0))
+            or (
+                stage_idx == int(getattr(args, 'cam_area_min_stage', 0))
+                and iteration < int(getattr(
+                    args, 'cam_area_warmup_iters', 0))
+            )
+        ):
+            self._last_cam_phase = 'seed'
+        else:
+            self._last_cam_phase = 'grow'
+
         optimizer.zero_grad()
         self.bn_matcher.clear()
 
@@ -1234,16 +1492,28 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
 
         cam_area_loss = torch.zeros(1, device=self.device)
         if getattr(args, 'lambda_cam_area', 0.0) > 0:
-            cam_area_loss = self.compute_cam_area_band_loss(
-                labels, stage_idx=stage_idx, iteration=iteration)
+            if cam_constraints_active:
+                cam_area_loss = self.compute_cam_area_band_loss(
+                    labels, stage_idx=stage_idx, iteration=iteration)
+                self._last_cam_area_applied_weight = (
+                    self._last_cam_area_weight)
+            else:
+                # refine에서도 drift를 관측하되 objective에는 포함하지 않는다.
+                with torch.no_grad():
+                    self.compute_cam_area_band_loss(
+                        labels, stage_idx=stage_idx, iteration=iteration)
+                self._last_cam_area_applied_weight = 0.0
 
         cam_compact_loss = torch.zeros(1, device=self.device)
-        if args.lambda_cam_compact > 0:
+        if args.lambda_cam_compact > 0 and cam_constraints_active:
             if getattr(args, 'use_cam_anchor_grid', False):
                 cam_compact_loss = self.compute_cam_grid_anchor_compact_loss(
                     labels, stage_idx=stage_idx, iteration=iteration)
             else:
                 cam_compact_loss = self.compute_cam_compact_loss(labels)
+
+        self._update_cam_phase_stability(
+            onehot_loss, stage_idx=stage_idx, iteration=iteration)
 
         edge_loss = torch.zeros(1, device=self.device)
         if args.lambda_edge > 0:
@@ -1836,6 +2106,18 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
                         f"transform={self._last_shape_transform})"
                     )
                 shape_str += " | "
+            cam_phase_str = ""
+            if getattr(args, 'cam_phase_auto_stop', False):
+                cam_phase_str = (
+                    f"CAMPhase: {self._last_cam_phase}"
+                    f"(on={self._last_cam_constraints_active},"
+                    f"n={self._last_cam_phase_window_count}/"
+                    f"{args.cam_phase_stability_window},"
+                    f"ma={self._last_cam_phase_window_area_loss:.6f},"
+                    f"band={self._last_cam_phase_window_in_band:.2f},"
+                    f"ce={self._last_cam_phase_window_onehot:.6f},"
+                    f"lcc={self._last_cam_phase_window_lcc:.2f}) | "
+                )
             print(f"[Stage{stage_idx} "
                   f"Iter {iteration:05d}] "
                   f"Loss: {total_loss.item():.4f} | "
@@ -1849,8 +2131,16 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
                   f"(A={getattr(self, '_last_cam_area', 0):.2f},"
                   f"[{getattr(self, '_last_cam_area_min', 0):.2f},"
                   f"{getattr(self, '_last_cam_area_max', 0):.2f}],"
-                  f"w={getattr(self, '_last_cam_area_weight', 0):.2f}) | "
+                  f"target=[{getattr(self, '_last_cam_area_target_min', 0):.2f},"
+                  f"{getattr(self, '_last_cam_area_target_max', 0):.2f}],"
+                  f"tp={getattr(self, '_last_cam_area_target_progress', 0):.2f},"
+                  f"w={getattr(self, '_last_cam_area_applied_weight', 0):.2f},"
+                  f"in={getattr(self, '_last_cam_area_in_band_ratio', 0):.2f},"
+                  f"cc={getattr(self, '_last_cam_component_count', 0):.2f},"
+                  f"lcc={getattr(self, '_last_cam_lcc_ratio', 0):.2f},"
+                  f"one={getattr(self, '_last_cam_single_component_ratio', 0):.2f}) | "
                   f"CCompact: {cam_compact_loss.item():.4f} | "
+                  f"{cam_phase_str}"
                   f"Anchor(w={getattr(self, '_last_cam_anchor_weight', 0):.2f},"
                   f"d={getattr(self, '_last_cam_anchor_distance', 0):.3f},"
                   f"max={getattr(self, '_last_cam_anchor_distance_max', 0):.3f}) | "
@@ -1917,7 +2207,39 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
             'cam_area_ratio': getattr(self, '_last_cam_area', 0.0),
             'cam_area_min': getattr(self, '_last_cam_area_min', 0.0),
             'cam_area_max': getattr(self, '_last_cam_area_max', 0.0),
-            'cam_area_weight': getattr(self, '_last_cam_area_weight', 0.0),
+            'cam_area_weight': getattr(
+                self, '_last_cam_area_applied_weight', 0.0),
+            'cam_area_schedule_weight': getattr(
+                self, '_last_cam_area_weight', 0.0),
+            'cam_area_violation': getattr(
+                self, '_last_cam_area_violation', 0.0),
+            'cam_area_in_band_ratio': getattr(
+                self, '_last_cam_area_in_band_ratio', 0.0),
+            'cam_component_count': getattr(
+                self, '_last_cam_component_count', 0.0),
+            'cam_lcc_ratio': getattr(
+                self, '_last_cam_lcc_ratio', 0.0),
+            'cam_single_component_ratio': getattr(
+                self, '_last_cam_single_component_ratio', 0.0),
+            'cam_area_target_min': getattr(
+                self, '_last_cam_area_target_min', 0.0),
+            'cam_area_target_max': getattr(
+                self, '_last_cam_area_target_max', 0.0),
+            'cam_area_target_progress': getattr(
+                self, '_last_cam_area_target_progress', 0.0),
+            'cam_phase': getattr(self, '_last_cam_phase', 'legacy'),
+            'cam_constraints_active': getattr(
+                self, '_last_cam_constraints_active', 1),
+            'cam_phase_window_count': getattr(
+                self, '_last_cam_phase_window_count', 0),
+            'cam_phase_window_area_loss': getattr(
+                self, '_last_cam_phase_window_area_loss', 0.0),
+            'cam_phase_window_in_band': getattr(
+                self, '_last_cam_phase_window_in_band', 0.0),
+            'cam_phase_window_onehot': getattr(
+                self, '_last_cam_phase_window_onehot', 0.0),
+            'cam_phase_window_lcc': getattr(
+                self, '_last_cam_phase_window_lcc', 0.0),
             # erase_rounds는 기존 consumer와의 호환을 위해 평균값으로 유지하고,
             # 분포를 복원할 수 있도록 추가 필드를 제공한다.
             'erase_rounds': erase_rounds_mean,
@@ -1953,7 +2275,19 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
                 "erase_active_start\terase_round_hist\t"
                 "edge_direction\tedge_isolation\tedge_multiscale\t"
                 "soft_cam_area\tedge_background_ratio\t"
-                "edge_background_loss\n"
+                "edge_background_loss\tcam_area\tcam_compact\t"
+                "cam_area_ratio\tcam_area_min\tcam_area_max\t"
+                "cam_area_weight\tcam_area_schedule_weight\t"
+                "cam_area_violation\tcam_area_in_band_ratio\t"
+                "cam_phase\tcam_constraints_active\t"
+                "cam_phase_window_count\t"
+                "cam_phase_window_area_loss\t"
+                "cam_phase_window_in_band\t"
+                "cam_phase_window_onehot\t"
+                "cam_component_count\tcam_lcc_ratio\t"
+                "cam_single_component_ratio\t"
+                "cam_area_target_min\tcam_area_target_max\t"
+                "cam_area_target_progress\tcam_phase_window_lcc\n"
             )
             for m in loss_history:
                 f.write(
@@ -1996,7 +2330,29 @@ class AdaptiveEraseGenerator(CoarseToFineGenerator):
                     f"{m.get('edge_multiscale', 0.0):.6f}\t"
                     f"{m.get('soft_cam_area', 0.0):.6f}\t"
                     f"{m.get('edge_background_ratio', 0.0):.6f}\t"
-                    f"{m.get('edge_background_loss', 0.0):.6f}\n"
+                    f"{m.get('edge_background_loss', 0.0):.6f}\t"
+                    f"{m.get('cam_area', 0.0):.6f}\t"
+                    f"{m.get('cam_compact', 0.0):.6f}\t"
+                    f"{m.get('cam_area_ratio', 0.0):.6f}\t"
+                    f"{m.get('cam_area_min', 0.0):.6f}\t"
+                    f"{m.get('cam_area_max', 0.0):.6f}\t"
+                    f"{m.get('cam_area_weight', 0.0):.6f}\t"
+                    f"{m.get('cam_area_schedule_weight', 0.0):.6f}\t"
+                    f"{m.get('cam_area_violation', 0.0):.6f}\t"
+                    f"{m.get('cam_area_in_band_ratio', 0.0):.6f}\t"
+                    f"{m.get('cam_phase', 'legacy')}\t"
+                    f"{m.get('cam_constraints_active', 1)}\t"
+                    f"{m.get('cam_phase_window_count', 0)}\t"
+                    f"{m.get('cam_phase_window_area_loss', 0.0):.6f}\t"
+                    f"{m.get('cam_phase_window_in_band', 0.0):.6f}\t"
+                    f"{m.get('cam_phase_window_onehot', 0.0):.6f}\t"
+                    f"{m.get('cam_component_count', 0.0):.6f}\t"
+                    f"{m.get('cam_lcc_ratio', 0.0):.6f}\t"
+                    f"{m.get('cam_single_component_ratio', 0.0):.6f}\t"
+                    f"{m.get('cam_area_target_min', 0.0):.6f}\t"
+                    f"{m.get('cam_area_target_max', 0.0):.6f}\t"
+                    f"{m.get('cam_area_target_progress', 0.0):.6f}\t"
+                    f"{m.get('cam_phase_window_lcc', 0.0):.6f}\n"
                 )
         print(f"  -> Loss history 저장: {loss_path}")
 
@@ -2139,8 +2495,32 @@ def parse_args():
     ap.add_argument('--cam_area_warmup_iters', type=int, default=0,
                     help='최초 적용 stage에서 CAM area loss의 warm-up iteration 수')
     ap.add_argument('--cam_area_ramp_iters', type=int, default=0,
-                    help='최초 적용 stage의 warm-up 후 선형 ramp iteration 수; '
+                    help='최초 적용 stage의 warm-up 후 loss weight 선형 ramp '
+                         'iteration 수; '
                          '이후 stage는 full weight 유지')
+    ap.add_argument('--cam_area_start_min', type=float, default=None,
+                    help='target-band ramp 시작 lower bound; 미지정 시 cam_area_min')
+    ap.add_argument('--cam_area_start_max', type=float, default=None,
+                    help='target-band ramp 시작 upper bound; 미지정 시 cam_area_max')
+    ap.add_argument('--cam_area_target_ramp_iters', type=int, default=0,
+                    help='시작 area band에서 최종 band까지 선형 이동할 iteration 수')
+    ap.add_argument('--cam_phase_auto_stop', action='store_true',
+                    help='CAM area가 안정되면 CAM-area와 compactness를 함께 끄고 '
+                         'refinement phase로 전환')
+    ap.add_argument('--cam_phase_stop_min_stage', type=int, default=-1,
+                    help='조건 판정을 허용할 최소 stage; -1이면 마지막 stage만 사용')
+    ap.add_argument('--cam_phase_stability_window', type=int, default=300,
+                    help='refinement 전환 판정에 사용할 최근 iteration window')
+    ap.add_argument('--cam_phase_area_loss_threshold', type=float,
+                    default=5e-4,
+                    help='window 평균 CAM-area violation 상한')
+    ap.add_argument('--cam_phase_in_band_ratio', type=float, default=0.9,
+                    help='window 평균 샘플별 area-band 만족 비율 하한')
+    ap.add_argument('--cam_phase_onehot_threshold', type=float, default=0.01,
+                    help='window 평균 one-hot CE 상한')
+    ap.add_argument('--cam_phase_lcc_ratio', type=float, default=0.0,
+                    help='window 평균 largest connected-component 비율 하한; '
+                         '0이면 전환 조건에서 비활성')
     ap.add_argument('--use_cam_anchor_grid', action='store_true',
                     help='clean CAM 무게중심을 nearest 3x3 safe anchor에 한 번 고정하고, '
                          'CAM-area ramp로 anchor compactness를 적용')
@@ -2242,6 +2622,39 @@ def parse_args():
         raise ValueError('--cam_area_min_stage must be non-negative')
     if args.cam_area_warmup_iters < 0 or args.cam_area_ramp_iters < 0:
         raise ValueError('CAM area warm-up/ramp iterations must be non-negative')
+    if args.cam_area_target_ramp_iters < 0:
+        raise ValueError('--cam_area_target_ramp_iters must be non-negative')
+    if ((args.cam_area_start_min is None)
+            != (args.cam_area_start_max is None)):
+        raise ValueError(
+            '--cam_area_start_min and --cam_area_start_max must be set together')
+    if args.cam_area_start_min is not None:
+        if not 0 <= args.cam_area_start_min <= args.cam_area_start_max <= 1:
+            raise ValueError(
+                'CAM start-area bounds must satisfy 0 <= min <= max <= 1')
+    if args.cam_phase_stop_min_stage < -1:
+        raise ValueError('--cam_phase_stop_min_stage must be -1 or non-negative')
+    if args.cam_phase_stability_window <= 0:
+        raise ValueError('--cam_phase_stability_window must be positive')
+    if args.cam_phase_area_loss_threshold < 0:
+        raise ValueError('--cam_phase_area_loss_threshold must be non-negative')
+    if not 0 <= args.cam_phase_in_band_ratio <= 1:
+        raise ValueError('--cam_phase_in_band_ratio must be in [0, 1]')
+    if args.cam_phase_onehot_threshold < 0:
+        raise ValueError('--cam_phase_onehot_threshold must be non-negative')
+    if not 0 <= args.cam_phase_lcc_ratio <= 1:
+        raise ValueError('--cam_phase_lcc_ratio must be in [0, 1]')
+    if args.cam_phase_auto_stop:
+        if args.lambda_cam_area <= 0:
+            raise ValueError(
+                '--cam_phase_auto_stop requires --lambda_cam_area > 0')
+        if args.lambda_cam_compact <= 0:
+            raise ValueError(
+                '--cam_phase_auto_stop requires --lambda_cam_compact > 0')
+        if args.cam_area_min_stage < 1:
+            raise ValueError(
+                '--cam_phase_auto_stop seed phase requires '
+                '--cam_area_min_stage >= 1')
     return args
 
 
@@ -2313,6 +2726,24 @@ def main():
     print(f"  cam_area_min_stage={args.cam_area_min_stage}  "
           f"warmup={args.cam_area_warmup_iters}  "
           f"ramp={args.cam_area_ramp_iters}  ramp_once=True")
+    start_area_min = (args.cam_area_min if args.cam_area_start_min is None
+                      else args.cam_area_start_min)
+    start_area_max = (args.cam_area_max if args.cam_area_start_max is None
+                      else args.cam_area_start_max)
+    print(f"  cam_area_target=[{start_area_min}, {start_area_max}] -> "
+          f"[{args.cam_area_min}, {args.cam_area_max}]  "
+          f"ramp={args.cam_area_target_ramp_iters}")
+    if args.cam_phase_auto_stop:
+        stop_stage = ("final" if args.cam_phase_stop_min_stage < 0
+                      else str(args.cam_phase_stop_min_stage))
+        print(
+            f"  cam_phase=seed-grow-refine  stop_min_stage={stop_stage}  "
+            f"window={args.cam_phase_stability_window}  "
+            f"area_loss<={args.cam_phase_area_loss_threshold}  "
+            f"in_band>={args.cam_phase_in_band_ratio}  "
+            f"onehot<={args.cam_phase_onehot_threshold}  "
+            f"lcc>={args.cam_phase_lcc_ratio}"
+        )
     print(f"  cam_anchor_grid={args.use_cam_anchor_grid}  "
           f"anchors=nearest [1/3, 1/2, 2/3]^2  "
           f"selection=clean@stage{args.cam_area_min_stage}/"
