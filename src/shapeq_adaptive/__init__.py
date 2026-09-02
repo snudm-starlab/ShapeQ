@@ -1,0 +1,2 @@
+"""Adaptive ShapeQ generator components."""
+

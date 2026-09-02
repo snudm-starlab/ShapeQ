@@ -22,8 +22,6 @@ ImageNet 224 default:
 
 import argparse
 import math
-import sys
-import os
 
 from shapeq_generator_core import CoarseToFineGenerator
 

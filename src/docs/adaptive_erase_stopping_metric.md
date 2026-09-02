@@ -1,7 +1,10 @@
 # Adaptive Erasing — "몇 번 지울지" 판단 메트릭
 
 > 이 문서는 **confidence-gated cascade erasing**에서 *지우는 횟수 K를 어떻게 결정하는가* 그 판단 로직만 정리한다.
-> 구현: [`shapeq_adaptive_erase.py`](../shapeq_adaptive_erase.py) `_adaptive_cascade_erase`, `stage_update`.
+> 구현: [`shapeq_adaptive/erasing.py`](../shapeq_adaptive/erasing.py)
+> `_adaptive_cascade_erase`,
+> [`shapeq_adaptive/optimization.py`](../shapeq_adaptive/optimization.py)
+> `stage_update`.
 
 ---
 
@@ -21,16 +24,16 @@
 k번째 round까지 CAM 상위 영역을 **누적 마스킹**한 뒤, 남은 픽셀만 남긴 erased 이미지를 teacher에 통과시켜 **정답 클래스 확률**을 잰다:
 
 ```
-p_k = mean_over_batch(  softmax(teacher(erased_image_k))[label]  )
+p_k[i] = softmax(teacher(erased_image_k[i]))[label[i]]
 ```
 
 - `p_k`가 **크다** = 상위 부위를 지웠는데도 남은 곳으로 여전히 잘 맞힘 → 아직 지울 여지 있음.
 - `p_k`가 **급락/저하** = 남은 영역엔 판별 근거가 별로 없음 → 그만 지움.
 
-코드: [`shapeq_adaptive_erase.py:127-128`](../shapeq_adaptive_erase.py#L127-L128)
+코드: [`shapeq_adaptive/erasing.py`](../shapeq_adaptive/erasing.py)
 
 ```python
-conf_k = F.softmax(out_er, dim=1).gather(1, labels.unsqueeze(1)).squeeze(1).mean().item()
+conf_k = F.softmax(out_er, dim=1).gather(1, labels.unsqueeze(1)).squeeze(1)
 ```
 
 ---
@@ -40,7 +43,7 @@ conf_k = F.softmax(out_er, dim=1).gather(1, labels.unsqueeze(1)).squeeze(1).mean
 ### 3-1. Timing gate — cascade를 아예 시작할지
 
 매 iteration마다 아래 **세 조건을 모두** 만족해야 cascade에 진입한다
-([`shapeq_adaptive_erase.py:201-203`](../shapeq_adaptive_erase.py#L201-L203)):
+([`shapeq_adaptive/optimization.py`](../shapeq_adaptive/optimization.py)):
 
 | 게이트 | 조건 | 이유 |
 |---|---|---|
@@ -53,7 +56,7 @@ conf_k = F.softmax(out_er, dim=1).gather(1, labels.unsqueeze(1)).squeeze(1).mean
 ### 3-2. Stop 판정 — round를 언제 멈출지
 
 cascade 루프는 `k = 0 … k_max-1`을 돌며, **매 round 끝에서 아래 중 하나라도 걸리면 즉시 정지**
-([`shapeq_adaptive_erase.py:99-133`](../shapeq_adaptive_erase.py#L99-L133)):
+([`shapeq_adaptive/erasing.py`](../shapeq_adaptive/erasing.py)):
 
 | # | 정지 조건 | 수식 | 의미 |
 |---|---|---|---|
@@ -69,7 +72,7 @@ cascade 루프는 `k = 0 … k_max-1`을 돌며, **매 round 끝에서 아래 �
 ## 4. Round별 loss 가중 (decay)
 
 각 round의 erased 이미지 CE는 `w_k = decay^k`로 가중되어 backward된다
-([`shapeq_adaptive_erase.py:116-117`](../shapeq_adaptive_erase.py#L116-L117)):
+([`shapeq_adaptive/erasing.py`](../shapeq_adaptive/erasing.py)):
 
 ```python
 w_k = decay ** k
@@ -87,12 +90,12 @@ w_k = decay ** k
 
 `clean_conf = 0.9`로 gate 통과했다고 가정. round마다 남은 confidence `p_k`:
 
-> **round 1에는 `prev_conf`가 아직 없어 knee①은 검사하지 않는다.** 따라서 첫 round에서 멈추려면
-> ②(`p_1 < conf_abs`)만 가능하다. knee①은 round 2부터 유효하다.
+`p_0`는 지우기 전 clean confidence다. 따라서 첫 round부터
+`p_1 < conf_drop · p_0` knee 조건을 검사한다.
 
 | 이미지 유형 | p_1 | p_2 | p_3 | 판정 흐름 | 최종 K |
 |---|---|---|---|---|---|
-| **단일 부위** (눈 하나) | 0.05 | – | – | p_1=0.05 < conf_abs(0.1) → ② 정지 (round1엔 ② 만 가능) | 1 |
+| **단일 부위** (눈 하나) | 0.05 | – | – | p_1=0.05 < conf_abs(0.1) → ② 정지 | 1 |
 | **집중형** | 0.50 | 0.08 | – | round1: 0.50 통과 → round2: p_2=0.08 < conf_abs(0.1) → ② 정지 | 2 |
 | **급락형** | 0.60 | 0.25 | – | round2: p_2=0.25 < conf_drop·p_1(0.6·0.60=0.36) → ① knee 정지 | 2 |
 | **분산형** (눈·귀·무늬) | 0.70 | 0.55 | 0.42 | knee 없음(0.55≥0.42, 0.42≥0.33), conf_abs 위 → ③ k_max 도달 | 3 |
@@ -122,4 +125,5 @@ w_k = decay ** k
 - **첫 round에서 이미 `p_1 < conf_abs`** → ②로 K=1에서 정지 (지나친 과다 erase 방지).
 - **`p_k`가 계속 높게 유지** → ③ `k_max`가 상한을 강제 (무한 forward 방지).
 - **누적 마스크가 이미지를 거의 덮음** → ④ 남은 셀 부족으로 `thr`가 `-inf` → 정지.
-- 정지 판정은 **batch 평균 `p_k`** 기반이라, 배치 전체가 한꺼번에 같은 K로 멈춘다(이미지별 개별 K가 아님). 이미지별 독립 K가 필요하면 per-sample 마스킹으로 확장해야 한다 — 현재는 batch 단위.
+- 정지 판정은 **샘플별 `p_k[i]`** 기반이다. 멈춘 샘플은 다음 round의
+  forward/backward에서 제외되며, `round_counts`에 샘플별 K가 기록된다.

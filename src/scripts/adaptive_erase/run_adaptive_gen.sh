@@ -80,6 +80,14 @@ CAM_PHASE_AREA_LOSS_THRESHOLD="${CAM_PHASE_AREA_LOSS_THRESHOLD:-0.0005}"
 CAM_PHASE_IN_BAND_RATIO="${CAM_PHASE_IN_BAND_RATIO:-0.90}"
 CAM_PHASE_ONEHOT_THRESHOLD="${CAM_PHASE_ONEHOT_THRESHOLD:-0.01}"
 CAM_PHASE_LCC_RATIO="${CAM_PHASE_LCC_RATIO:-0.0}"
+STAGE3_PEAK_METRICS="${STAGE3_PEAK_METRICS:-0}"
+STAGE3_PEAK_EVERY="${STAGE3_PEAK_EVERY:-10}"
+STAGE3_PEAK_THRESHOLD="${STAGE3_PEAK_THRESHOLD:-0.50}"
+STAGE3_PEAK_MIN_DISTANCE="${STAGE3_PEAK_MIN_DISTANCE:-0.25}"
+STAGE3_RESIDUAL_METRICS="${STAGE3_RESIDUAL_METRICS:-0}"
+STAGE3_RESIDUAL_CAM_THRESHOLD="${STAGE3_RESIDUAL_CAM_THRESHOLD:-0.50}"
+STAGE3_RESIDUAL_DILATION="${STAGE3_RESIDUAL_DILATION:-0}"
+STAGE3_RESIDUAL_MASK_FEATHER="${STAGE3_RESIDUAL_MASK_FEATHER:-7}"
 USE_CAM_ANCHOR_GRID="${USE_CAM_ANCHOR_GRID:-1}"
 # local shape 레버 (이전엔 인자 자체가 없어 엔진 기본값 0.5/4 가 숨어있었음)
 L_CAM_COMPACT="${L_CAM_COMPACT:-0.1}"   # 과도한 CAM collapse를 피하도록 완화
@@ -232,6 +240,8 @@ elif [[ "${STRUCTURAL_PRESET}" == "6" ]]; then
     CAM_PHASE_AUTO_STOP=1
     CAM_PHASE_STOP_MIN_STAGE=-1
     CAM_PHASE_LCC_RATIO=0.80
+    STAGE3_PEAK_METRICS=1
+    STAGE3_RESIDUAL_METRICS=1
     USE_CAM_ANCHOR_GRID=0
 elif [[ "${STRUCTURAL_PRESET}" != "0" ]]; then
     echo "STRUCTURAL_PRESET은 0, 1, 2, 4, 5, 6 중 하나여야 합니다." >&2
@@ -308,6 +318,8 @@ echo "  cam_area_min_stage=${CAM_AREA_MIN_STAGE} warmup=${CAM_AREA_WARMUP_ITERS}
 echo "  cam_area_target=[${CAM_AREA_START_MIN},${CAM_AREA_START_MAX}]->[${CAM_AREA_MIN},${CAM_AREA_MAX}] target_ramp=${CAM_AREA_TARGET_RAMP_ITERS}"
 echo "  cam_phase_auto_stop=${CAM_PHASE_AUTO_STOP} stop_min_stage=${CAM_PHASE_STOP_MIN_STAGE} window=${CAM_PHASE_STABILITY_WINDOW}"
 echo "  cam_phase_conditions=area_loss<=${CAM_PHASE_AREA_LOSS_THRESHOLD} in_band>=${CAM_PHASE_IN_BAND_RATIO} onehot<=${CAM_PHASE_ONEHOT_THRESHOLD} lcc>=${CAM_PHASE_LCC_RATIO}"
+echo "  stage3_peak_metrics=${STAGE3_PEAK_METRICS} every=${STAGE3_PEAK_EVERY} threshold=${STAGE3_PEAK_THRESHOLD} min_distance=${STAGE3_PEAK_MIN_DISTANCE} (metric-only)"
+echo "  stage3_residual_metrics=${STAGE3_RESIDUAL_METRICS} cam_threshold=${STAGE3_RESIDUAL_CAM_THRESHOLD} dilation=${STAGE3_RESIDUAL_DILATION} feather=${STAGE3_RESIDUAL_MASK_FEATHER} (metric-only)"
 echo "  cam_anchor_grid=${USE_CAM_ANCHOR_GRID} anchors=[1/3,1/2,2/3]^2 nearest-clean-centroid"
 echo "  k_max=${ERASE_K_MAX} conf_drop=${ERASE_CONF_DROP} conf_abs=${ERASE_CONF_ABS}"
 echo "  erase_loss=${ERASE_LOSS_MODE} margin=${ERASE_MARGIN}"
@@ -323,6 +335,16 @@ fi
 CAM_PHASE_ARGS=()
 if [[ "${CAM_PHASE_AUTO_STOP}" == "1" ]]; then
     CAM_PHASE_ARGS+=(--cam_phase_auto_stop)
+fi
+
+STAGE3_PEAK_ARGS=()
+if [[ "${STAGE3_PEAK_METRICS}" == "1" ]]; then
+    STAGE3_PEAK_ARGS+=(--use_stage3_peak_metrics)
+fi
+
+STAGE3_RESIDUAL_ARGS=()
+if [[ "${STAGE3_RESIDUAL_METRICS}" == "1" ]]; then
+    STAGE3_RESIDUAL_ARGS+=(--use_stage3_residual_metrics)
 fi
 
 SOFT_CAM_ARGS=()
@@ -394,6 +416,14 @@ CUDA_VISIBLE_DEVICES="${GPU}" python -u shapeq_adaptive_erase.py \
     --cam_phase_in_band_ratio "${CAM_PHASE_IN_BAND_RATIO}" \
     --cam_phase_onehot_threshold "${CAM_PHASE_ONEHOT_THRESHOLD}" \
     --cam_phase_lcc_ratio "${CAM_PHASE_LCC_RATIO}" \
+    ${STAGE3_PEAK_ARGS[@]+"${STAGE3_PEAK_ARGS[@]}"} \
+    --stage3_peak_metric_every "${STAGE3_PEAK_EVERY}" \
+    --stage3_peak_threshold "${STAGE3_PEAK_THRESHOLD}" \
+    --stage3_peak_min_distance "${STAGE3_PEAK_MIN_DISTANCE}" \
+    ${STAGE3_RESIDUAL_ARGS[@]+"${STAGE3_RESIDUAL_ARGS[@]}"} \
+    --stage3_residual_cam_threshold "${STAGE3_RESIDUAL_CAM_THRESHOLD}" \
+    --stage3_residual_dilation "${STAGE3_RESIDUAL_DILATION}" \
+    --stage3_residual_mask_feather "${STAGE3_RESIDUAL_MASK_FEATHER}" \
     ${CAM_ANCHOR_ARGS[@]+"${CAM_ANCHOR_ARGS[@]}"} \
     --lambda_cam_compact "${L_CAM_COMPACT}" --patch_size "${PATCH}" \
     --shape_min_stage "${SHAPE_MIN_STAGE}" \
@@ -439,4 +469,12 @@ if [[ "${STRUCTURAL_PRESET}" == "5" ]]; then
     echo "  - composition metric: whole/part/broken, part_gap/broken_gap, joint_sat"
 fi
 echo "  - cam/softcam_union_iter*.png와 로그 softA/bgR/bgL로 soft CAM 확인"
+if [[ "${STAGE3_PEAK_METRICS}" == "1" ]]; then
+    echo "  - cam/stage3_gradcamheat_iter*.png, stage3_peakoverlay_iter*.png"
+    echo "  - loss history의 stage3_peak_* 열 (metric-only)"
+fi
+if [[ "${STAGE3_RESIDUAL_METRICS}" == "1" ]]; then
+    echo "  - cam/stage3_mainregion_mask/erased 및 stage3_residual_camoverlay_iter*.png"
+    echo "  - loss history의 stage3_residual_* 열과 stage3_residual_history_batch*.tsv"
+fi
 echo "  - loss history의 erase_rounds_* 컬럼 확인"
