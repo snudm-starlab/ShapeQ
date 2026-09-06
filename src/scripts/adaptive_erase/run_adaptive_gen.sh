@@ -40,6 +40,9 @@ STAGES_RES="${STAGES_RES:-84,140,224}"
 STAGES_ITERS="${STAGES_ITERS:-2500,2500,3500}"   # 시각화용으로 약간 축소 (원본 2500/2500/3500)
 LR="${LR:-0.02}"
 BN_PATIENCE="${BN_PATIENCE:-0}"   # 0 disables BN-loss early stopping
+# stage 전환(84->140->224) 시 주입하는 노이즈 크기. 키우면 같은 recipe/class라도
+# stage마다 최종 이미지가 더 갈라져서 고정된 이미지 예산 안에서 다양성을 늘리는 데 쓸 수 있다.
+STAGE_TRANSITION_NOISE="${STAGE_TRANSITION_NOISE:-0.02}"
 
 # base loss (working recipe)
 L_ONEHOT="${L_ONEHOT:-0.3}"; L_BN="${L_BN:-1.0}"; L_TV="${L_TV:-0.3}"
@@ -295,7 +298,7 @@ echo "  no_shape_control=${NO_SHAPE_CONTROL} (1이면 preset의 shape branch만 
 echo "  stages=${STAGES_RES} iters=${STAGES_ITERS}  class=${TARGET_CLASS}"
 echo "  batch=${BATCH} total=${TOTAL} balanced_labels=${BALANCED_LABELS}"
 echo "  global_batch_range=[${BATCH_START},${BATCH_END:-auto}) shard=${SHARD_ID:-none}/${NUM_SHARDS:-none}"
-echo "  lr=${LR} bn_patience=${BN_PATIENCE}"
+echo "  lr=${LR} bn_patience=${BN_PATIENCE} stage_transition_noise=${STAGE_TRANSITION_NOISE}"
 echo "  shape=${L_SHAPE} patch=${PATCH} cam=${L_CAM}/H[${E_CAM_MIN},${E_CAM}] cam_compact=${L_CAM_COMPACT} tv=${L_TV}"
 echo "  edge=${L_EDGE} mode=${EDGE_MODE} dir/iso/ms=${EDGE_DIRECTION_W}/${EDGE_ISOLATION_W}/${EDGE_MULTISCALE_W} legacy_entropy_target=${E_EDGE}"
 echo "  soft_cam_edge=${SOFT_CAM_EDGE} threshold/temp/dilate/ema=${SOFT_CAM_THRESHOLD}/${SOFT_CAM_TEMPERATURE}/${SOFT_CAM_DILATION}/${SOFT_CAM_EMA}"
@@ -381,7 +384,7 @@ CUDA_VISIBLE_DEVICES="${GPU}" python -u shapeq_adaptive_erase.py \
     --seed "${SEED}" --lr "${LR}" \
     --bn_patience "${BN_PATIENCE}" \
     --resolutions "${STAGES_RES}" --iters_per_stage "${STAGES_ITERS}" \
-    --stage_transition_noise 0.02 \
+    --stage_transition_noise "${STAGE_TRANSITION_NOISE}" \
     --lambda_onehot "${L_ONEHOT}" --lambda_bn "${L_BN}" --lambda_tv "${L_TV}" \
     --lambda_l2 "${L_L2}" --lambda_edge "${L_EDGE}" --lambda_shape "${L_SHAPE}" \
     --edge_loss_mode "${EDGE_MODE}" \
