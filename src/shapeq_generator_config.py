@@ -76,6 +76,10 @@ def parse_args():
 
     # 기본
     parser.add_argument('--model_name', type=str, default='resnet50')
+    parser.add_argument(
+        '--teacher_checkpoint', type=str, default=None,
+        help='Optional teacher checkpoint. resnet34_cifar100은 미지정 시 '
+             'ShapeQ/checkpoints/resnet34.pth를 사용한다.')
     parser.add_argument('--dataset', type=str, default='imagenet',
                         choices=['cifar10', 'cifar100', 'imagenet'])
     parser.add_argument('--output_dir', type=str, default='./synthetic_multistage_output')

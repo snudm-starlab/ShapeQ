@@ -8,8 +8,10 @@
 #   - 로그의 AdvErase histogram에서 샘플별 round 수가 달라지는지
 #   - stageX_.../cam/ 의 erase 전(camoverlay) vs 후(erased_camoverlay) CAM 비교
 #
-# ImageNet recipe(multi-stage 84,140,224) 기반, 단일 클래스 소량 생성.
-# 값은 env로 override 가능.
+# ImageNet/CIFAR recipe를 dataset profile로 분리한다. 값은 env로 override 가능.
+# CIFAR-100 example:
+#   DATASET=cifar100 TEACHER_CHECKPOINT=/path/to/resnet34.pth \
+#   bash scripts/adaptive_erase/run_adaptive_gen.sh
 # =============================================================================
 set -euo pipefail
 SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -19,8 +21,64 @@ done
 [ -f "${SRC_DIR}/shapeq_adaptive_erase.py" ] || SRC_DIR="$(pwd)"
 cd "${SRC_DIR}"
 
-MODEL="${MODEL:-resnet18}"
 DATASET="${DATASET:-imagenet}"
+case "${DATASET}" in
+    imagenet)
+        PROFILE_MODEL="resnet18"
+        PROFILE_STAGES_RES="84,140,224"
+        PROFILE_STAGES_ITERS="2500,2500,3500"
+        PROFILE_LR="0.02"
+        PROFILE_PATCH="16"
+        PROFILE_FOREGROUND_PATCH="56"
+        PROFILE_LOWPASS_SIZE="56"
+        PROFILE_LOWPASS_SIZES="28,40,56"
+        PROFILE_GRID_SIZE="6"
+        PROFILE_SOFT_CAM_DILATION="15"
+        PROFILE_BILATERAL_SIGMA_SPACE="75.0"
+        PROFILE_EDGE_ENTROPY="8.7"
+        ;;
+    cifar100)
+        PROFILE_MODEL="resnet34_cifar100"
+        PROFILE_STAGES_RES="12,20,32"
+        PROFILE_STAGES_ITERS="1500,1500,2500"
+        PROFILE_LR="0.01"
+        PROFILE_PATCH="8"
+        PROFILE_FOREGROUND_PATCH="8"
+        PROFILE_LOWPASS_SIZE="16"
+        PROFILE_LOWPASS_SIZES="8,12,16"
+        PROFILE_GRID_SIZE="4"
+        PROFILE_SOFT_CAM_DILATION="3"
+        PROFILE_BILATERAL_SIGMA_SPACE="11.0"
+        PROFILE_EDGE_ENTROPY="6.0"
+        ;;
+    cifar10)
+        PROFILE_MODEL="resnet20_cifar10"
+        PROFILE_STAGES_RES="12,20,32"
+        PROFILE_STAGES_ITERS="1500,1500,2500"
+        PROFILE_LR="0.01"
+        PROFILE_PATCH="8"
+        PROFILE_FOREGROUND_PATCH="8"
+        PROFILE_LOWPASS_SIZE="16"
+        PROFILE_LOWPASS_SIZES="8,12,16"
+        PROFILE_GRID_SIZE="4"
+        PROFILE_SOFT_CAM_DILATION="3"
+        PROFILE_BILATERAL_SIGMA_SPACE="11.0"
+        PROFILE_EDGE_ENTROPY="6.0"
+        ;;
+    *)
+        echo "DATASET은 imagenet, cifar100, cifar10 중 하나여야 합니다." >&2
+        exit 2
+        ;;
+esac
+MODEL="${MODEL:-${PROFILE_MODEL}}"
+TEACHER_CHECKPOINT="${TEACHER_CHECKPOINT:-}"
+if [[ -n "${PYTHON_BIN:-}" ]]; then
+    PYTHON_BIN="${PYTHON_BIN}"
+elif command -v python >/dev/null 2>&1; then
+    PYTHON_BIN="python"
+else
+    PYTHON_BIN="python3"
+fi
 # TARGET_CLASS="${TARGET_CLASS:-281}"   # tabby cat (눈 뚜렷 → cascade 관찰 용이)
 TARGET_CLASS="${TARGET_CLASS:--1}"
 BATCH="${BATCH:-320}"
@@ -35,12 +93,12 @@ BATCH_END="${BATCH_END:-}"
 SHARD_ID="${SHARD_ID:-}"
 NUM_SHARDS="${NUM_SHARDS:-}"
 
-# multi-stage recipe (config_imagenet.env 기준)
-STAGES_RES="${STAGES_RES:-84,140,224}"
-STAGES_ITERS="${STAGES_ITERS:-2500,2500,3500}"   # 시각화용으로 약간 축소 (원본 2500/2500/3500)
-LR="${LR:-0.02}"
+# dataset별 multi-stage recipe
+STAGES_RES="${STAGES_RES:-${PROFILE_STAGES_RES}}"
+STAGES_ITERS="${STAGES_ITERS:-${PROFILE_STAGES_ITERS}}"
+LR="${LR:-${PROFILE_LR}}"
 BN_PATIENCE="${BN_PATIENCE:-0}"   # 0 disables BN-loss early stopping
-# stage 전환(84->140->224) 시 주입하는 노이즈 크기. 키우면 같은 recipe/class라도
+# stage 전환 시 주입하는 노이즈 크기. 키우면 같은 recipe/class라도
 # stage마다 최종 이미지가 더 갈라져서 고정된 이미지 예산 안에서 다양성을 늘리는 데 쓸 수 있다.
 STAGE_TRANSITION_NOISE="${STAGE_TRANSITION_NOISE:-0.02}"
 
@@ -55,13 +113,13 @@ EDGE_MULTISCALE_W="${EDGE_MULTISCALE_W:-0.5}"
 SOFT_CAM_EDGE="${SOFT_CAM_EDGE:-1}"
 SOFT_CAM_THRESHOLD="${SOFT_CAM_THRESHOLD:-0.35}"
 SOFT_CAM_TEMPERATURE="${SOFT_CAM_TEMPERATURE:-0.12}"
-SOFT_CAM_DILATION="${SOFT_CAM_DILATION:-15}"
+SOFT_CAM_DILATION="${SOFT_CAM_DILATION:-${PROFILE_SOFT_CAM_DILATION}}"
 SOFT_CAM_EMA="${SOFT_CAM_EMA:-0.8}"
 # 우선 metric-only. 충돌 확인 후 0보다 크게 설정해 외부 edge를 억제한다.
 EDGE_BG_WEIGHT="${EDGE_BG_WEIGHT:-0.0}"
 EDGE_BG_MAX_RATIO="${EDGE_BG_MAX_RATIO:-0.65}"
 L_CAM="${L_CAM:-0.0}"   # entropy loss; fixed-area 실험에서는 off
-E_CAM_MIN="${E_CAM_MIN:-2.5}"; E_CAM="${E_CAM:-3.0}"; E_EDGE="${E_EDGE:-8.7}"
+E_CAM_MIN="${E_CAM_MIN:-2.5}"; E_CAM="${E_CAM:-3.0}"; E_EDGE="${E_EDGE:-${PROFILE_EDGE_ENTROPY}}"
 CAM_ENTROPY_MIN_STAGE="${CAM_ENTROPY_MIN_STAGE:-1}"
 CAM_ENTROPY_WARMUP_ITERS="${CAM_ENTROPY_WARMUP_ITERS:-300}"
 CAM_ENTROPY_RAMP_ITERS="${CAM_ENTROPY_RAMP_ITERS:-500}"
@@ -94,7 +152,7 @@ STAGE3_RESIDUAL_MASK_FEATHER="${STAGE3_RESIDUAL_MASK_FEATHER:-7}"
 USE_CAM_ANCHOR_GRID="${USE_CAM_ANCHOR_GRID:-1}"
 # local shape 레버 (이전엔 인자 자체가 없어 엔진 기본값 0.5/4 가 숨어있었음)
 L_CAM_COMPACT="${L_CAM_COMPACT:-0.1}"   # 과도한 CAM collapse를 피하도록 완화
-PATCH="${PATCH:-16}"                     # patch-shuffle 크기. 4=너무 잘아 전역만 압박, 8~16=part-level
+PATCH="${PATCH:-${PROFILE_PATCH}}"         # dataset 해상도에 맞는 part-level patch
 SHAPE_MIN_STAGE="${SHAPE_MIN_STAGE:-2}"
 SHAPE_WARMUP_ITERS="${SHAPE_WARMUP_ITERS:-500}"
 SHAPE_RAMP_ITERS="${SHAPE_RAMP_ITERS:-1000}"
@@ -105,15 +163,27 @@ SHAPE_START_CONF="${SHAPE_START_CONF:-0.3}"
 SHAPE_CAM_MASS="${SHAPE_CAM_MASS:-0.7}"
 SHAPE_CAM_MIN_PATCHES="${SHAPE_CAM_MIN_PATCHES:-3}"
 SHAPE_CAM_MAX_PATCHES="${SHAPE_CAM_MAX_PATCHES:-8}"
-SHAPE_LOWPASS_SIZE="${SHAPE_LOWPASS_SIZE:-56}"
-SHAPE_LOWPASS_SIZES="${SHAPE_LOWPASS_SIZES:-28,40,56}"
+SHAPE_LOWPASS_SIZE="${SHAPE_LOWPASS_SIZE:-${PROFILE_LOWPASS_SIZE}}"
+SHAPE_LOWPASS_SIZES="${SHAPE_LOWPASS_SIZES:-${PROFILE_LOWPASS_SIZES}}"
 SHAPE_NEGATIVE_MARGIN="${SHAPE_NEGATIVE_MARGIN:-0.0}"
-SHAPE_GRID_SIZE="${SHAPE_GRID_SIZE:-6}"
+SHAPE_GRID_SIZE="${SHAPE_GRID_SIZE:-${PROFILE_GRID_SIZE}}"
 SHAPE_PART_GAP="${SHAPE_PART_GAP:-1.0}"
 SHAPE_BROKEN_GAP="${SHAPE_BROKEN_GAP:-1.0}"
 SHAPE_BILATERAL_KERNEL="${SHAPE_BILATERAL_KERNEL:-5}"
 SHAPE_BILATERAL_SIGMA_COLOR="${SHAPE_BILATERAL_SIGMA_COLOR:-0.6666667}"
-SHAPE_BILATERAL_SIGMA_SPACE="${SHAPE_BILATERAL_SIGMA_SPACE:-75.0}"
+SHAPE_BILATERAL_SIGMA_SPACE="${SHAPE_BILATERAL_SIGMA_SPACE:-${PROFILE_BILATERAL_SIGMA_SPACE}}"
+
+# ResNet-18 QAT의 RandomResizedCrop gap을 줄이는 optional objective.
+# 기본 0이므로 기존 ResNet-50 및 기존 invocation은 변경되지 않는다.
+L_CROP_CONSISTENCY="${L_CROP_CONSISTENCY:-0}"
+CROP_CONSISTENCY_MIN_STAGE="${CROP_CONSISTENCY_MIN_STAGE:-0}"
+CROP_CONSISTENCY_WARMUP_ITERS="${CROP_CONSISTENCY_WARMUP_ITERS:-0}"
+CROP_CONSISTENCY_RAMP_ITERS="${CROP_CONSISTENCY_RAMP_ITERS:-0}"
+CROP_CONSISTENCY_EVERY="${CROP_CONSISTENCY_EVERY:-1}"
+CROP_CONSISTENCY_SCALE_MIN="${CROP_CONSISTENCY_SCALE_MIN:-0.5}"
+CROP_CONSISTENCY_SCALE_MAX="${CROP_CONSISTENCY_SCALE_MAX:-1.0}"
+CROP_CONSISTENCY_TEMPERATURE="${CROP_CONSISTENCY_TEMPERATURE:-1.0}"
+CROP_CONSISTENCY_START_CONF="${CROP_CONSISTENCY_START_CONF:-0.3}"
 
 # ---- Adaptive multi-erase 파라미터 ----
 L_ERASE="${L_ERASE:-0}"          # lambda_adv_erase
@@ -151,12 +221,12 @@ if [[ "${STRUCTURAL_PRESET}" == "1" ]]; then
     CAM_AREA_RAMP_ITERS=400
 elif [[ "${STRUCTURAL_PRESET}" == "2" ]]; then
     # preset 1은 기존 16x16 전체 shuffle A/B 재현용으로 보존한다.
-    # preset 2는 detached clean CAM이 선택한 56x56 macro-patch만
+    # preset 2는 detached clean CAM이 선택한 macro-patch만
     # 샘플별로 섞고, background는 그대로 둔 채 clean 대비 margin drop을 본다.
     L_EDGE=0
     SOFT_CAM_EDGE=0
     L_SHAPE=0.05
-    PATCH=56
+    PATCH="${PRESET2_PATCH:-${PROFILE_FOREGROUND_PATCH}}"
     SHAPE_LOSS_MODE=cam_relative_margin
     SHAPE_MARGIN=1.0
     SHAPE_START_CONF=0.3
@@ -177,7 +247,7 @@ elif [[ "${STRUCTURAL_PRESET}" == "2" ]]; then
     CAM_AREA_WARMUP_ITERS=100
     CAM_AREA_RAMP_ITERS=400
 elif [[ "${STRUCTURAL_PRESET}" == "4" ]]; then
-    # preset 4: 28 -> 40 -> 56 low-pass view를 iteration마다 순환한다.
+    # preset 4: dataset profile의 low-pass view를 iteration마다 순환한다.
     # 고정 해상도 하나에만 맞춘 coarse shortcut을 줄이면서 iteration당
     # 추가 teacher forward는 하나로 유지한다.
     L_EDGE=0
@@ -186,7 +256,7 @@ elif [[ "${STRUCTURAL_PRESET}" == "4" ]]; then
     SHAPE_LOSS_MODE=multiscale_lowpass_margin
     SHAPE_MARGIN=1.0
     SHAPE_START_CONF=0.3
-    SHAPE_LOWPASS_SIZES=28,40,56
+    SHAPE_LOWPASS_SIZES="${PRESET4_LOWPASS_SIZES:-${PROFILE_LOWPASS_SIZES}}"
     SHAPE_MIN_STAGE=0
     SHAPE_WARMUP_ITERS=0
     SHAPE_RAMP_ITERS=300
@@ -211,7 +281,7 @@ elif [[ "${STRUCTURAL_PRESET}" == "5" ]]; then
     L_SHAPE=0.05
     SHAPE_LOSS_MODE=composition_margin
     SHAPE_START_CONF=0.3
-    SHAPE_GRID_SIZE=6
+    SHAPE_GRID_SIZE="${PRESET5_GRID_SIZE:-${PROFILE_GRID_SIZE}}"
     SHAPE_PART_GAP=1.0
     SHAPE_BROKEN_GAP=1.0
     SHAPE_MIN_STAGE=0
@@ -293,6 +363,7 @@ OUT="${OUT:-${DEFAULT_OUT}}"
 
 echo "=============================================================="
 echo "  Adaptive multi-erase 생성 실험"
+echo "  dataset=${DATASET} model=${MODEL} teacher_checkpoint=${TEACHER_CHECKPOINT:-auto}"
 echo "  structural_preset=${STRUCTURAL_PRESET}"
 echo "  no_shape_control=${NO_SHAPE_CONTROL} (1이면 preset의 shape branch만 비활성화)"
 echo "  stages=${STAGES_RES} iters=${STAGES_ITERS}  class=${TARGET_CLASS}"
@@ -315,6 +386,8 @@ echo "  shape_lowpass_sizes=${SHAPE_LOWPASS_SIZES}"
 echo "  shape_controlled=grid${SHAPE_GRID_SIZE} pos_margin=${SHAPE_MARGIN} neg_margin=${SHAPE_NEGATIVE_MARGIN}"
 echo "  shape_composition=grid${SHAPE_GRID_SIZE} part_gap=${SHAPE_PART_GAP} broken_gap=${SHAPE_BROKEN_GAP}"
 echo "  bilateral=kernel${SHAPE_BILATERAL_KERNEL} sigma_color/space=${SHAPE_BILATERAL_SIGMA_COLOR}/${SHAPE_BILATERAL_SIGMA_SPACE}"
+echo "  crop_consistency=${L_CROP_CONSISTENCY} min_stage=${CROP_CONSISTENCY_MIN_STAGE} warmup/ramp=${CROP_CONSISTENCY_WARMUP_ITERS}/${CROP_CONSISTENCY_RAMP_ITERS} every=${CROP_CONSISTENCY_EVERY}"
+echo "  crop_consistency_view=scale[${CROP_CONSISTENCY_SCALE_MIN},${CROP_CONSISTENCY_SCALE_MAX}] temp=${CROP_CONSISTENCY_TEMPERATURE} start_conf=${CROP_CONSISTENCY_START_CONF}"
 echo "  cam_entropy_min_stage=${CAM_ENTROPY_MIN_STAGE} warmup=${CAM_ENTROPY_WARMUP_ITERS} ramp=${CAM_ENTROPY_RAMP_ITERS}"
 echo "  cam_area=${L_CAM_AREA}/A[${CAM_AREA_MIN},${CAM_AREA_MAX}] threshold=${CAM_AREA_THRESHOLD} temperature=${CAM_AREA_TEMPERATURE}"
 echo "  cam_area_min_stage=${CAM_AREA_MIN_STAGE} warmup=${CAM_AREA_WARMUP_ITERS} weight_ramp=${CAM_AREA_RAMP_ITERS} ramp_once=1"
@@ -375,8 +448,14 @@ if ! [[ "${L_SHAPE}" =~ ^0+([.]0+)?$ ]]; then
     SHAPE_ENABLE_ARGS+=(--use_shape_shuffle)
 fi
 
-CUDA_VISIBLE_DEVICES="${GPU}" python -u shapeq_adaptive_erase.py \
+TEACHER_ARGS=()
+if [[ -n "${TEACHER_CHECKPOINT}" ]]; then
+    TEACHER_ARGS+=(--teacher_checkpoint "${TEACHER_CHECKPOINT}")
+fi
+
+CUDA_VISIBLE_DEVICES="${GPU}" "${PYTHON_BIN}" -u shapeq_adaptive_erase.py \
     --model_name "${MODEL}" --dataset "${DATASET}" \
+    ${TEACHER_ARGS[@]+"${TEACHER_ARGS[@]}"} \
     --target_class "${TARGET_CLASS}" \
     ${BALANCED_LABEL_ARGS[@]+"${BALANCED_LABEL_ARGS[@]}"} \
     "${BATCH_RANGE_ARGS[@]}" \
@@ -448,6 +527,15 @@ CUDA_VISIBLE_DEVICES="${GPU}" python -u shapeq_adaptive_erase.py \
     --shape_bilateral_kernel_size "${SHAPE_BILATERAL_KERNEL}" \
     --shape_bilateral_sigma_color "${SHAPE_BILATERAL_SIGMA_COLOR}" \
     --shape_bilateral_sigma_space "${SHAPE_BILATERAL_SIGMA_SPACE}" \
+    --lambda_crop_consistency "${L_CROP_CONSISTENCY}" \
+    --crop_consistency_min_stage "${CROP_CONSISTENCY_MIN_STAGE}" \
+    --crop_consistency_warmup_iters "${CROP_CONSISTENCY_WARMUP_ITERS}" \
+    --crop_consistency_ramp_iters "${CROP_CONSISTENCY_RAMP_ITERS}" \
+    --crop_consistency_every "${CROP_CONSISTENCY_EVERY}" \
+    --crop_consistency_scale_min "${CROP_CONSISTENCY_SCALE_MIN}" \
+    --crop_consistency_scale_max "${CROP_CONSISTENCY_SCALE_MAX}" \
+    --crop_consistency_temperature "${CROP_CONSISTENCY_TEMPERATURE}" \
+    --crop_consistency_start_conf "${CROP_CONSISTENCY_START_CONF}" \
     --cam_target_entropy "${E_CAM}" --edge_target_entropy "${E_EDGE}" \
     ${SHAPE_ENABLE_ARGS[@]+"${SHAPE_ENABLE_ARGS[@]}"} \
     --use_cam_erasing --lambda_adv_erase "${L_ERASE}" --cam_erase_ratio "${ERASE_RATIO}" \

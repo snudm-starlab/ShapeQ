@@ -16,22 +16,29 @@ class CamControlMixin:
         ResNet50에서 그 위치는 마지막 residual branch의 BN/add/ReLU *이전*
         tensor이므로, GAP/FC가 실제로 받는 feature와 다르다. Adaptive 실험은
         ``features.stage4`` 출력(BN + residual add + ReLU 이후 7x7 feature)을
-        사용하여 표준 CAM 정의와 맞춘다.
+        사용하여 표준 CAM 정의와 맞춘다. CIFAR checkpoint의
+        ``layer4``/``layer3`` 명명법도 동일하게 처리한다.
         """
         modules = dict(self.teacher_model.named_modules())
-        cam_layer_name = 'features.stage4'
-        stage3_layer_name = 'features.stage3'
-        if cam_layer_name not in modules:
-            candidates = [name for name in modules if name.endswith('stage4')]
+        layer_pairs = (
+            ('features.stage4', 'features.stage3'),
+            ('layer4', 'layer3'),
+        )
+        selected_pair = next(
+            (pair for pair in layer_pairs
+             if pair[0] in modules and pair[1] in modules),
+            None,
+        )
+        if selected_pair is None:
+            candidates = [
+                name for name in modules
+                if name.endswith(('stage4', 'stage3', 'layer4', 'layer3'))
+            ]
             raise ValueError(
-                f"CAM layer {cam_layer_name!r} not found; candidates={candidates}"
+                'CAM stage pair not found; expected one of '
+                f'{layer_pairs}, candidates={candidates}'
             )
-        if stage3_layer_name not in modules:
-            candidates = [name for name in modules if name.endswith('stage3')]
-            raise ValueError(
-                f"Stage3 layer {stage3_layer_name!r} not found; "
-                f"candidates={candidates}"
-            )
+        cam_layer_name, stage3_layer_name = selected_pair
 
         fc_layer = None
         fc_layer_name = None

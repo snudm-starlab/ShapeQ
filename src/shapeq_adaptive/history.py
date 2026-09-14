@@ -23,6 +23,9 @@ class AdaptiveHistoryMixin:
                 "shape_broken_margin\tshape_part_gap\tshape_broken_gap\t"
                 "shape_part_satisfied_ratio\t"
                 "shape_broken_satisfied_ratio\t"
+                "crop_consistency\tcrop_consistency_weight\t"
+                "crop_consistency_active\tcrop_consistency_agreement\t"
+                "crop_consistency_target_acc\t"
                 "edge\tgrad\tcam_entropy\tadv_erase\t"
                 "erase_margin\terase_satisfied_ratio\t"
                 "erase_rounds_mean\terase_rounds_min\terase_rounds_max\t"
@@ -88,6 +91,11 @@ class AdaptiveHistoryMixin:
                     f"{m.get('shape_broken_gap', 0.0):.6f}\t"
                     f"{m.get('shape_part_satisfied_ratio', 0.0):.6f}\t"
                     f"{m.get('shape_broken_satisfied_ratio', 0.0):.6f}\t"
+                    f"{m.get('crop_consistency', 0.0):.6f}\t"
+                    f"{m.get('crop_consistency_weight', 0.0):.6f}\t"
+                    f"{m.get('crop_consistency_active', 0)}\t"
+                    f"{m.get('crop_consistency_agreement', 0.0):.6f}\t"
+                    f"{m.get('crop_consistency_target_acc', 0.0):.6f}\t"
                     f"{m.get('edge', 0.0):.6f}\t{m['grad']:.6f}\t"
                     f"{m.get('cam_entropy', 0.0):.6f}\t"
                     f"{m.get('adv_erase', 0.0):.6f}\t"
@@ -181,4 +189,3 @@ class AdaptiveHistoryMixin:
                             values.append(f'{float(value):.6f}')
                     residual_file.write('\t'.join(values) + '\n')
             print(f"  -> Stage3 residual history 저장: {residual_path}")
-

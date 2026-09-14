@@ -95,6 +95,26 @@ def parse_args():
                     help='[0,1] pixel 공간에서 bilateral color sigma')
     ap.add_argument('--shape_bilateral_sigma_space', type=float, default=75.0,
                     help='bilateral spatial sigma (pixel 단위)')
+    ap.add_argument('--lambda_crop_consistency', type=float, default=0.0,
+                    help='ResNet-18 전용 full/crop teacher-distribution KL weight; '
+                         '0이면 기존 경로를 정확히 유지')
+    ap.add_argument('--crop_consistency_min_stage', type=int, default=0,
+                    help='crop consistency를 적용할 최소 stage index')
+    ap.add_argument('--crop_consistency_warmup_iters', type=int, default=0,
+                    help='최초 적용 stage의 crop consistency warm-up')
+    ap.add_argument('--crop_consistency_ramp_iters', type=int, default=0,
+                    help='warm-up 후 crop consistency weight 선형 ramp')
+    ap.add_argument('--crop_consistency_every', type=int, default=1,
+                    help='N iteration마다 crop consistency forward 수행')
+    ap.add_argument('--crop_consistency_scale_min', type=float, default=0.5,
+                    help='random resized crop의 최소 area ratio')
+    ap.add_argument('--crop_consistency_scale_max', type=float, default=1.0,
+                    help='random resized crop의 최대 area ratio')
+    ap.add_argument('--crop_consistency_temperature', type=float, default=1.0,
+                    help='full/crop distribution KL temperature')
+    ap.add_argument('--crop_consistency_start_conf', type=float, default=0.3,
+                    help='full-view target confidence가 이 값 이상인 '
+                         '샘플에만 crop consistency 적용')
     ap.add_argument('--edge_loss_mode', choices=['entropy', 'contour'],
                     default='contour',
                     help='entropy=기존 edge concentration, '
@@ -219,6 +239,31 @@ def parse_args():
     if min(args.erase_margin, args.shape_margin,
            args.shape_part_gap, args.shape_broken_gap) < 0:
         raise ValueError('erase/shape margins and gaps must be non-negative')
+    if args.lambda_crop_consistency < 0:
+        raise ValueError('--lambda_crop_consistency must be non-negative')
+    if args.lambda_crop_consistency > 0:
+        if not (args.dataset == 'imagenet'
+                and args.model_name == 'resnet18'):
+            raise ValueError(
+                '--lambda_crop_consistency is restricted to '
+                '--dataset imagenet --model_name resnet18 so the '
+                'ResNet-50 recipe cannot change accidentally')
+    if args.crop_consistency_min_stage < 0:
+        raise ValueError('--crop_consistency_min_stage must be non-negative')
+    if (args.crop_consistency_warmup_iters < 0
+            or args.crop_consistency_ramp_iters < 0):
+        raise ValueError(
+            'crop consistency warm-up/ramp iterations must be non-negative')
+    if args.crop_consistency_every <= 0:
+        raise ValueError('--crop_consistency_every must be positive')
+    if not (0 < args.crop_consistency_scale_min
+            <= args.crop_consistency_scale_max <= 1):
+        raise ValueError(
+            'crop consistency scale must satisfy 0 < min <= max <= 1')
+    if args.crop_consistency_temperature <= 0:
+        raise ValueError('--crop_consistency_temperature must be positive')
+    if not 0 <= args.crop_consistency_start_conf <= 1:
+        raise ValueError('--crop_consistency_start_conf must be in [0, 1]')
     if not 0 <= args.shape_start_conf <= 1:
         raise ValueError('--shape_start_conf must be in [0, 1]')
     if not 0 < args.shape_cam_mass_fraction <= 1:
@@ -366,6 +411,15 @@ def run(generator_cls):
     print(f"  shape_min_stage={args.shape_min_stage}  "
           f"shape_warmup_iters={args.shape_warmup_iters}  "
           f"shape_ramp_iters={args.shape_ramp_iters}")
+    print(f"  crop_consistency=lambda{args.lambda_crop_consistency}  "
+          f"stage>={args.crop_consistency_min_stage}  "
+          f"warmup/ramp={args.crop_consistency_warmup_iters}/"
+          f"{args.crop_consistency_ramp_iters}  "
+          f"every={args.crop_consistency_every}  "
+          f"scale=[{args.crop_consistency_scale_min}, "
+          f"{args.crop_consistency_scale_max}]  "
+          f"temperature={args.crop_consistency_temperature}  "
+          f"start_conf={args.crop_consistency_start_conf}")
     if args.shape_loss_mode == 'composition_margin':
         print(f"  shape_loss={args.shape_loss_mode}  "
               f"part_gap={args.shape_part_gap}  "
@@ -457,5 +511,4 @@ def run(generator_cls):
         generator.optimize(batch_idx=batch_idx)
 
     print(f"\n  완료! 결과: {args.output_dir}")
-
 

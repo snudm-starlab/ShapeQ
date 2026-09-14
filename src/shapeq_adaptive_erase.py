@@ -21,6 +21,7 @@ from shapeq_generator_core import CoarseToFineGenerator
 from shapeq_adaptive.cam_control import CamControlMixin
 from shapeq_adaptive.cli import run
 from shapeq_adaptive.common import AdaptiveCommonMixin
+from shapeq_adaptive.crop_consistency import CropConsistencyMixin
 from shapeq_adaptive.diagnostics import Stage3DiagnosticsMixin
 from shapeq_adaptive.edge import EdgeObjectiveMixin
 from shapeq_adaptive.erasing import AdaptiveErasingMixin
@@ -40,6 +41,7 @@ class AdaptiveEraseGenerator(
         Stage3DiagnosticsMixin,
         EdgeObjectiveMixin,
         AdaptiveErasingMixin,
+        CropConsistencyMixin,
         OptimizationLoopMixin,
         StepOutputMixin,
         AdaptiveVisualizationMixin,
@@ -84,6 +86,9 @@ class AdaptiveEraseGenerator(
         self._last_shape_broken_satisfied_ratio = 0.0
         self._last_erase_margin = 0.0
         self._last_erase_satisfied_ratio = 0.0
+        self._last_crop_consistency_active = 0
+        self._last_crop_consistency_agreement = 0.0
+        self._last_crop_consistency_target_acc = 0.0
         self._reset_cam_anchor_state()
         self._reset_soft_cam_state()
         self._reset_cam_phase_state()

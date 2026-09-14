@@ -85,6 +85,60 @@ class AdaptiveStructureTest(unittest.TestCase):
             r'--[A-Za-z_][A-Za-z0-9_]*', script))
         self.assertEqual(sorted(script_flags - parser_flags), [])
 
+    def test_run_script_has_imagenet_and_cifar100_profiles(self):
+        script = (SRC / 'scripts' / 'adaptive_erase'
+                  / 'run_adaptive_gen.sh').read_text(encoding='utf-8')
+        self.assertIn('PROFILE_STAGES_RES="84,140,224"', script)
+        self.assertIn('PROFILE_STAGES_RES="12,20,32"', script)
+        self.assertIn('PROFILE_MODEL="resnet34_cifar100"', script)
+        self.assertIn('--teacher_checkpoint', script)
+
+    def test_resnet34_loader_supports_checkpoint_naming_layouts(self):
+        source = (SRC / 'utils' / 'get_resnet34.py').read_text(
+            encoding='utf-8')
+        self.assertIn("'conv1.weight'", source)
+        self.assertIn("'layer1.0.conv1.weight'", source)
+        self.assertIn("'linear.weight'", source)
+        self.assertIn("'features.init_block.conv.weight'", source)
+        self.assertIn("'output.weight'", source)
+
+    def test_cam_setup_supports_pytorchcv_and_named_resnet_layouts(self):
+        source = (ADAPTIVE / 'cam_control.py').read_text(encoding='utf-8')
+        self.assertIn("('features.stage4', 'features.stage3')", source)
+        self.assertIn("('layer4', 'layer3')", source)
+
+    def test_crop_consistency_is_opt_in_and_resnet18_only(self):
+        cli = (ADAPTIVE / 'cli.py').read_text(encoding='utf-8')
+        common = (SRC / 'scripts' / 'adaptive_erase'
+                  / 'run_adaptive_gen.sh').read_text(encoding='utf-8')
+        resnet18 = (SRC / 'scripts' / 'adaptive_erase'
+                    / 'run_imagenet_resnet18_crop_preset_mix.sh').read_text(
+                        encoding='utf-8')
+        resnet50 = (SRC / 'scripts' / 'adaptive_erase'
+                    / 'run_imagenet_resnet50_preset_mix.sh').read_text(
+                        encoding='utf-8')
+
+        self.assertIn("default=0.0", cli)
+        self.assertIn("args.model_name == 'resnet18'", cli)
+        self.assertIn('L_CROP_CONSISTENCY="${L_CROP_CONSISTENCY:-0}"', common)
+        self.assertIn('MODEL=resnet18', resnet18)
+        self.assertIn('L_CROP_CONSISTENCY="${L_CROP_CONSISTENCY:-0.05}"',
+                      resnet18)
+        self.assertIn('MODEL=resnet50', resnet50)
+        self.assertIn('L_CROP_CONSISTENCY=0', resnet50)
+
+    def test_resnet50_recipe_freezes_the_known_preset_mix(self):
+        script = (SRC / 'scripts' / 'adaptive_erase'
+                  / 'run_imagenet_resnet50_preset_mix.sh').read_text(
+                      encoding='utf-8')
+        self.assertIn('PRESETS:-1,2,4,5,6', script)
+        self.assertIn('IMAGES_PER_PRESET:-1024', script)
+        self.assertIn('STRUCTURAL_PRESET=0', script)
+        for mode in ('target_margin', 'cam_relative_margin',
+                     'multiscale_lowpass_margin', 'composition_margin'):
+            self.assertIn(f'SHAPE_LOSS_MODE={mode}', script)
+        self.assertIn('CAM_PHASE_AUTO_STOP=1', script)
+
     def test_aggregate_history_header_matches_rows(self):
         tree = parsed(ADAPTIVE / 'history.py')
         save_method = next(
@@ -109,7 +163,7 @@ class AdaptiveStructureTest(unittest.TestCase):
                 if isinstance(piece, ast.Constant)
                 and isinstance(piece.value, str)
             ))
-        self.assertEqual(widths, [90, 90])
+        self.assertEqual(widths, [95, 95])
 
 
 if __name__ == '__main__':

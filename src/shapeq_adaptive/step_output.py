@@ -17,6 +17,8 @@ class StepArtifacts:
     cam_area_loss: Any
     cam_compact_loss: Any
     edge_loss: Any
+    crop_consistency_loss: Any
+    crop_consistency_weight: float
     shape_loss: Any
     shape_weight: float
     adv_erase_loss: Any
@@ -40,6 +42,8 @@ class StepOutputMixin:
         cam_area_loss = step.cam_area_loss
         cam_compact_loss = step.cam_compact_loss
         edge_loss = step.edge_loss
+        crop_consistency_loss = step.crop_consistency_loss
+        crop_consistency_weight = step.crop_consistency_weight
         shape_loss = step.shape_loss
         shape_weight = step.shape_weight
         adv_erase_loss = step.adv_erase_loss
@@ -135,6 +139,15 @@ class StepOutputMixin:
                         f"transform={self._last_shape_transform})"
                     )
                 shape_str += " | "
+            crop_consistency_str = ""
+            if getattr(args, 'lambda_crop_consistency', 0.0) > 0:
+                crop_consistency_str = (
+                    f"CropKL(w={crop_consistency_weight:.4f},"
+                    f"active={self._last_crop_consistency_active},"
+                    f"agree={self._last_crop_consistency_agreement:.2f},"
+                    f"target_acc={self._last_crop_consistency_target_acc:.2f}): "
+                    f"{crop_consistency_loss.item():.4f} | "
+                )
             cam_phase_str = ""
             if getattr(args, 'cam_phase_auto_stop', False):
                 cam_phase_str = (
@@ -211,6 +224,7 @@ class StepOutputMixin:
                   f"d={getattr(self, '_last_cam_anchor_distance', 0):.3f},"
                   f"max={getattr(self, '_last_cam_anchor_distance_max', 0):.3f}) | "
                   f"{edge_str}"
+                  f"{crop_consistency_str}"
                   f"{shape_str}"
                   f"{adv_erase_str}"
                   f"L2: {l2_loss.item():.4f} | "
@@ -228,6 +242,8 @@ class StepOutputMixin:
         cam_area_loss = step.cam_area_loss
         cam_compact_loss = step.cam_compact_loss
         edge_loss = step.edge_loss
+        crop_consistency_loss = step.crop_consistency_loss
+        crop_consistency_weight = step.crop_consistency_weight
         shape_loss = step.shape_loss
         shape_weight = step.shape_weight
         adv_erase_loss = step.adv_erase_loss
@@ -251,6 +267,13 @@ class StepOutputMixin:
             'cam_anchor_distance_max': getattr(
                 self, '_last_cam_anchor_distance_max', 0.0),
             'edge': edge_loss.item(),
+            'crop_consistency': crop_consistency_loss.item(),
+            'crop_consistency_weight': crop_consistency_weight,
+            'crop_consistency_active': self._last_crop_consistency_active,
+            'crop_consistency_agreement': (
+                self._last_crop_consistency_agreement),
+            'crop_consistency_target_acc': (
+                self._last_crop_consistency_target_acc),
             'edge_direction': getattr(self, '_last_edge_direction', 0.0),
             'edge_isolation': getattr(self, '_last_edge_isolation', 0.0),
             'edge_multiscale': getattr(self, '_last_edge_multiscale', 0.0),
@@ -382,4 +405,3 @@ class StepOutputMixin:
             'erase_active_start': erase_active_start,
             'erase_round_hist': ','.join(map(str, erase_round_hist)),
         }
-

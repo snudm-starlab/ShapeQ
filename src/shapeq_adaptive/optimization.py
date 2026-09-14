@@ -89,6 +89,19 @@ class OptimizationLoopMixin:
             edge_loss = self.compute_edge_concentration_loss(
                 image, spatial_mask=soft_cam_mask)
 
+        crop_consistency_loss = torch.zeros(1, device=self.device)
+        crop_consistency_weight = self._crop_consistency_weight(
+            stage_idx, iteration)
+        self._last_crop_consistency_active = 0
+        self._last_crop_consistency_agreement = 0.0
+        self._last_crop_consistency_target_acc = 0.0
+        if crop_consistency_weight > 0:
+            # Use the same jittered full view as the main teacher forward.
+            # The detached full distribution is the target; only the crop
+            # path sends a gradient to the synthetic image.
+            crop_consistency_loss = self.compute_crop_consistency_loss(
+                aug_image, output, labels)
+
         l2_loss = latent.pow(2).mean()
 
         # ── Backward pass 1: main losses ──
@@ -99,6 +112,7 @@ class OptimizationLoopMixin:
                      + args.lambda_cam_area * cam_area_loss
                      + args.lambda_cam_compact * cam_compact_loss
                      + args.lambda_edge * edge_loss
+                     + crop_consistency_weight * crop_consistency_loss
                      + args.lambda_l2 * l2_loss)
         main_loss.backward()
 
@@ -609,6 +623,8 @@ class OptimizationLoopMixin:
             cam_area_loss=cam_area_loss,
             cam_compact_loss=cam_compact_loss,
             edge_loss=edge_loss,
+            crop_consistency_loss=crop_consistency_loss,
+            crop_consistency_weight=crop_consistency_weight,
             shape_loss=shape_loss,
             shape_weight=shape_weight,
             adv_erase_loss=adv_erase_loss,

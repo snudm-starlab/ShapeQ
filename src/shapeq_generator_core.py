@@ -31,6 +31,7 @@ Gradient 경로:
 
 import os
 import time
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -267,6 +268,8 @@ class CoarseToFineGenerator:
         self._erase_jitter_gen = None
         # Optional structural loss가 main-path jitter RNG를 바꾸지 않도록 분리.
         self._shape_shuffle_gen = None
+        # ResNet-18 crop-consistency를 위한 별도 optional RNG stream.
+        self._crop_consistency_gen = None
 
         # 출력 디렉토리 생성
         os.makedirs(args.output_dir, exist_ok=True)
@@ -294,7 +297,35 @@ class CoarseToFineGenerator:
 
     def _load_teacher_model(self):
         """Pretrained teacher model 로드."""
-        model = ptcv_get_model(self.args.model_name, pretrained=True)
+        checkpoint_path = getattr(self.args, 'teacher_checkpoint', None)
+        if self.args.model_name == 'resnet34_cifar100':
+            if self.args.dataset != 'cifar100':
+                raise ValueError(
+                    'resnet34_cifar100 requires --dataset cifar100')
+            if checkpoint_path is None:
+                checkpoint_path = (
+                    Path(__file__).resolve().parents[1]
+                    / 'checkpoints' / 'resnet34.pth'
+                )
+            from utils.get_resnet34 import resnet34_get_model
+            model = resnet34_get_model(
+                checkpoint_path=checkpoint_path,
+                map_location='cpu',
+                device=self.device,
+            )
+        else:
+            model = ptcv_get_model(self.args.model_name, pretrained=True)
+            if checkpoint_path is not None:
+                checkpoint = torch.load(
+                    Path(checkpoint_path).expanduser(), map_location='cpu')
+                if isinstance(checkpoint, dict):
+                    checkpoint = checkpoint.get(
+                        'state_dict', checkpoint.get('model_state_dict', checkpoint))
+                checkpoint = {
+                    (key[7:] if key.startswith('module.') else key): value
+                    for key, value in checkpoint.items()
+                }
+                model.load_state_dict(checkpoint)
         model = model.to(self.device)
         model.eval()
         for param in model.parameters():
@@ -766,6 +797,11 @@ class CoarseToFineGenerator:
         self._erase_jitter_gen.manual_seed(seed + 10007)  # 전역과 다른 stream
         self._shape_shuffle_gen = torch.Generator(device=self.device)
         self._shape_shuffle_gen.manual_seed(seed + 30011)
+        if (getattr(self.args, 'model_name', None) == 'resnet18'
+                and float(getattr(
+                    self.args, 'lambda_crop_consistency', 0.0)) > 0):
+            self._crop_consistency_gen = torch.Generator(device=self.device)
+            self._crop_consistency_gen.manual_seed(seed + 50021)
         print(f"  [Seed] 모든 RNG seed 고정: {seed} (cudnn.deterministic=True)")
 
     def _create_labels(self, batch_idx):
