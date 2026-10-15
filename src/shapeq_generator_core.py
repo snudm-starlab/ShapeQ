@@ -227,10 +227,6 @@ class CoarseToFineGenerator:
         print(f"  [Loss Targets]")
         print(f"    cam_target_entropy  = {args.cam_target_entropy}")
         print(f"    edge_target_entropy = {args.edge_target_entropy}")
-        print(f"  [CAM-guided Adversarial Erasing]")
-        print(f"    use_cam_erasing   = {args.use_cam_erasing}")
-        print(f"    lambda_adv_erase  = {args.lambda_adv_erase}")
-        print(f"    cam_erase_ratio   = {args.cam_erase_ratio}")
         print(f"  [Regularization]")
         print(f"    input_normalize = {not args.no_input_normalize}")
         if not args.no_input_normalize:
@@ -260,12 +256,6 @@ class CoarseToFineGenerator:
         # Loss 함수
         self.criterion = nn.CrossEntropyLoss().to(self.device)
 
-        # 시각화/검증용 버퍼 (erasing run에서만 채워짐)
-        self._last_erased_image = None
-        self._last_erase_mask = None
-        # erased-path jitter 전용 generator (seed 고정 시 _set_seed에서 생성).
-        # None이면 전역 RNG 사용(기존 동작 유지).
-        self._erase_jitter_gen = None
         # Optional structural loss가 main-path jitter RNG를 바꾸지 않도록 분리.
         self._shape_shuffle_gen = None
         # ResNet-18 crop-consistency를 위한 별도 optional RNG stream.
@@ -336,9 +326,6 @@ class CoarseToFineGenerator:
         """Input jittering (Translation invariance & Robustness).
 
         generator를 넘기면 전역 RNG 대신 해당 generator에서 offset을 뽑는다.
-        erasing run의 erased-path jitter를 별도 generator로 분리하여,
-        main-path의 전역 RNG 시퀀스가 erasing on/off와 무관하게 동일하도록 만든다
-        (A/B 비교의 공정성).
         """
         B, C, H, W = images.shape
         padded = F.pad(images, (padding, padding, padding, padding), mode='reflect')
@@ -511,53 +498,6 @@ class CoarseToFineGenerator:
         cam = F.relu(cam)
         return cam
 
-    def cam_guided_erasing(self, image, cam, erase_ratio):
-        """
-        CAM 활성화가 높은 영역을 마스킹하여 adversarial erasing을 수행한다.
-
-        Discriminative한 부분을 제거하면 나머지만으로 분류해야 하므로,
-        객체의 다양한 부위를 생성하도록 유도한다.
-
-        마스킹된 영역은 0이 아닌 channel-wise mean으로 채운다.
-        0으로 채우면 Conv 경계에서 극단적 gradient가 발생하여 NaN의 원인이 된다.
-
-        Args:
-            image: [B, 3, H, W] - 현재 생성 이미지
-            cam: [B, H_feat, W_feat] - CAM heatmap (e.g., 7x7)
-            erase_ratio: 마스킹할 비율 (0~1)
-
-        Returns:
-            erased_image: [B, 3, H, W] - CAM 활성 영역이 mean으로 채워진 이미지
-        """
-        B, C, H, W = image.shape
-
-        # CAM을 이미지 해상도로 upsample
-        cam_up = F.interpolate(
-            cam.detach().unsqueeze(1), size=(H, W),
-            mode='bilinear', align_corners=False
-        ).squeeze(1)  # [B, H, W]
-
-        # 상위 erase_ratio 만큼의 영역을 마스킹
-        cam_flat = cam_up.view(B, -1)  # [B, H*W]
-        k = int(H * W * erase_ratio)
-        k = max(k, 1)
-        # 하위 (1-erase_ratio) 번째 값 = 상위 erase_ratio의 경계
-        threshold = cam_flat.kthvalue(H * W - k, dim=1).values  # [B]
-
-        # 활성화가 threshold 이상인 곳 = 마스킹 대상
-        mask = (cam_up < threshold.view(B, 1, 1)).float()  # [B, H, W]
-        mask = mask.unsqueeze(1)  # [B, 1, H, W]
-
-        # 마스킹 영역을 channel-wise mean으로 채움 (0 대신)
-        # 급격한 0 boundary에서의 gradient explosion 방지
-        ch_mean = image.detach().mean(dim=[2, 3], keepdim=True)  # [B, 3, 1, 1]
-        fill = ch_mean.expand_as(image)
-
-        # 시각화/검증용: 이번 step에 어떤 영역을 가렸는지 기록 (1=유지, 0=가림)
-        self._last_erase_mask = mask.detach()
-
-        return image * mask + fill * (1 - mask)  # [B, 3, H, W]
-
     def compute_edge_concentration_loss(self, image):
         """
         이미지 edge의 spatial concentration을 측정.
@@ -684,40 +624,8 @@ class CoarseToFineGenerator:
             shape_loss = F.softmax(output_shuffled, dim=1).max(1)[0].mean()
             (args.lambda_shape * shape_loss).backward()
 
-        # ── Backward pass 3: CAM-guided adversarial erasing (독립 graph) ──
-        # 별도의 latent→image→teacher forward를 구성하여 gradient 분리.
-        # 단일 graph에 teacher 2회 forward를 넣으면 mask 경계의 불연속
-        # gradient가 깊은 네트워크를 역전파하며 폭발 → NaN의 근본 원인이었음.
-        adv_erase_loss = torch.zeros(1, device=self.device)
-        if args.use_cam_erasing and args.lambda_adv_erase > 0:
-            cam_heatmap = self._get_cam_heatmap(labels)
-
-            # 새로운 computation graph에서 image 재생성
-            image2 = self._latent_to_image(latent)
-            erased_image = self.cam_guided_erasing(
-                image2, cam_heatmap, erase_ratio=args.cam_erase_ratio
-            )
-            # 시각화/검증용: 가린 이미지를 기록 (jitter 적용 전)
-            if getattr(args, 'save_cam_vis', False):
-                self._last_erased_image = erased_image.detach()
-            # erased-path jitter는 전용 generator에서 뽑아 전역 RNG를 건드리지 않는다
-            # (main-path RNG가 erasing on/off와 무관하게 동일하도록 → 공정한 A/B)
-            erased_aug = self._random_jitter(
-                erased_image, padding=args.jitter_padding,
-                generator=self._erase_jitter_gen
-            )
-
-            # BN 수집 비활성화: erased image의 비정상적 statistics 방지
-            self.bn_matcher.enabled = False
-            output_erased = self.teacher_model(erased_aug)
-            self.bn_matcher.enabled = True
-
-            adv_erase_loss = self.criterion(output_erased, labels)
-            (args.lambda_adv_erase * adv_erase_loss).backward()
-
         total_loss = (main_loss.detach()
-                      + args.lambda_shape * shape_loss.detach()
-                      + args.lambda_adv_erase * adv_erase_loss.detach())
+                      + args.lambda_shape * shape_loss.detach())
 
         # Gradient clipping (NaN-safe)
         grad_norm = 0.0
@@ -738,9 +646,6 @@ class CoarseToFineGenerator:
         if iteration % args.log_interval == 0:
             gt = labels.data.cpu().numpy()
             d_acc = np.mean(np.argmax(output.data.cpu().numpy(), axis=1) == gt)
-            adv_erase_str = ""
-            if args.use_cam_erasing and args.lambda_adv_erase > 0:
-                adv_erase_str = f"AdvErase: {adv_erase_loss.item():.4f} | "
             shape_str = ""
             if args.use_shape_shuffle and args.lambda_shape > 0:
                 shape_str = f"Shape: {shape_loss.item():.4f} | "
@@ -754,7 +659,6 @@ class CoarseToFineGenerator:
                   f"CCompact: {cam_compact_loss.item():.4f} | "
                   f"Edge: {edge_loss.item():.4f}(H={getattr(self, '_last_edge_entropy', 0):.2f}) | "
                   f"{shape_str}"
-                  f"{adv_erase_str}"
                   f"L2: {l2_loss.item():.4f} | "
                   f"Grad: {grad_norm:.6f} | "
                   f"Acc: {100*d_acc:.1f}%")
@@ -768,7 +672,6 @@ class CoarseToFineGenerator:
             'cam_compact': cam_compact_loss.item(),
             'edge': edge_loss.item(),
             'shape': shape_loss.item(),
-            'adv_erase': adv_erase_loss.item(),
             'l2': l2_loss.item(),
             'grad': grad_norm,
             'cam_entropy': getattr(self, '_last_cam_entropy', 0.0),
@@ -779,10 +682,10 @@ class CoarseToFineGenerator:
     # ------------------------------------------------------------------
 
     def _set_seed(self, seed):
-        """모든 RNG(seed) 고정. A/B 실험에서 두 run의 초기 조건을 일치시킨다.
+        """모든 RNG(seed)를 고정한다.
 
         cudnn deterministic까지 켜서 conv 연산의 비결정성도 최대한 제거한다
-        (속도는 다소 느려지지만, erasing 외 변수를 통제하기 위함).
+        (속도는 다소 느려질 수 있다).
         """
         import random
         random.seed(seed)
@@ -792,9 +695,6 @@ class CoarseToFineGenerator:
             torch.cuda.manual_seed_all(seed)
             torch.backends.cudnn.deterministic = True
             torch.backends.cudnn.benchmark = False
-        # erased-path 전용 generator도 결정적으로 초기화 (전역 RNG와 분리)
-        self._erase_jitter_gen = torch.Generator(device=self.device)
-        self._erase_jitter_gen.manual_seed(seed + 10007)  # 전역과 다른 stream
         self._shape_shuffle_gen = torch.Generator(device=self.device)
         self._shape_shuffle_gen.manual_seed(seed + 30011)
         if (getattr(self.args, 'model_name', None) == 'resnet18'
@@ -1084,7 +984,7 @@ class CoarseToFineGenerator:
 
         print(f"  -> 시각화 저장: {stage_dir}/iter{iteration:05d}")
 
-        # CAM heatmap overlay / erased / mask 저장 (실험 모드)
+        # CAM heatmap overlay 저장 (실험 모드)
         if getattr(self.args, 'save_cam_vis', False):
             self._save_cam_visualization(latent, labels, stage_idx,
                                          resolution, iteration)
@@ -1137,14 +1037,7 @@ class CoarseToFineGenerator:
 
     def _save_cam_visualization(self, latent, labels, stage_idx, resolution,
                                 iteration):
-        """clean forward의 CAM heatmap을 현재 이미지 위에 overlay하여 저장.
-
-        erasing run에서는 직전 step에 가린 erased 이미지/mask도 함께 저장한다.
-        --save_erased_cam이 켜져 있으면, erase '전' 이미지의 CAM과 erase '후'
-        (가린) 이미지의 CAM을 둘 다 저장하여, erase가 모델 attention을 어떻게
-        바꾸는지 직접 비교할 수 있게 한다.
-        두 run(no-erase / erase)을 동일 파일명으로 떨어뜨려 나란히 비교한다.
-        """
+        """clean forward의 CAM heatmap을 현재 이미지 위에 overlay하여 저장한다."""
         args = self.args
         cam_dir = os.path.join(
             args.output_dir,
@@ -1153,7 +1046,7 @@ class CoarseToFineGenerator:
         os.makedirs(cam_dir, exist_ok=True)
         alpha = getattr(args, 'cam_vis_alpha', 0.5)
 
-        # (1) erase 전: clean 이미지의 CAM overlay
+        # clean 이미지의 CAM overlay
         with torch.no_grad():
             image = self._latent_to_image(latent)
         overlay, heat, ent_clean = self._compute_cam_overlay(image, labels, alpha)
@@ -1162,34 +1055,9 @@ class CoarseToFineGenerator:
         save_image(heat, os.path.join(cam_dir, f'camheat_iter{iteration:05d}.png'),
                    nrow=8, padding=2)
 
-        # erasing run: 직전 step에 가린 이미지 / mask 저장
-        erased = self._last_erased_image
-        mask = self._last_erase_mask
-        ent_erased = None
-        if erased is not None and mask is not None:
-            erased_vis = self._normalize_for_save(erased)
-            save_image(erased_vis, os.path.join(cam_dir, f'erased_iter{iteration:05d}.png'),
-                       nrow=8, padding=2)
-            # mask: 1=유지(흰색), 0=가린 영역(검정)
-            mask_vis = mask.detach().cpu().expand(-1, 3, -1, -1).clamp(0, 1)
-            save_image(mask_vis, os.path.join(cam_dir, f'mask_iter{iteration:05d}.png'),
-                       nrow=8, padding=2)
-
-            # (2) erase 후: 가린 이미지의 CAM overlay (토글: --save_erased_cam)
-            if getattr(args, 'save_erased_cam', False):
-                e_overlay, e_heat, ent_erased = self._compute_cam_overlay(
-                    erased, labels, alpha)
-                save_image(e_overlay,
-                           os.path.join(cam_dir, f'erased_camoverlay_iter{iteration:05d}.png'),
-                           nrow=8, padding=2)
-                save_image(e_heat,
-                           os.path.join(cam_dir, f'erased_camheat_iter{iteration:05d}.png'),
-                           nrow=8, padding=2)
-
-        ent_msg = f"H_clean={ent_clean:.3f}"
-        if ent_erased is not None:
-            ent_msg += f", H_erased={ent_erased:.3f}"
-        print(f"  -> CAM 시각화 저장: {cam_dir}/iter{iteration:05d} ({ent_msg})")
+        print(
+            f"  -> CAM 시각화 저장: {cam_dir}/iter{iteration:05d} "
+            f"(H_clean={ent_clean:.3f})")
 
     def _save_final_results(self, latent, labels, batch_idx=0):
         """최종 합성 이미지를 저장."""
@@ -1236,7 +1104,7 @@ class CoarseToFineGenerator:
         loss_path = os.path.join(self.args.output_dir, f'loss_history_batch{batch_idx:04d}.txt')
         with open(loss_path, 'w') as f:
             f.write("stage\tresolution\titeration\ttotal\tonehot\tbn\ttv\tcam\t"
-                    "shape\tedge\tgrad\tcam_entropy\tadv_erase\n")
+                    "shape\tedge\tgrad\tcam_entropy\n")
             for m in loss_history:
                 f.write(f"{m['stage']}\t{m['resolution']}\t{m['iteration']}\t"
                         f"{m['total']:.6f}\t{m['onehot']:.6f}\t"
@@ -1244,6 +1112,5 @@ class CoarseToFineGenerator:
                         f"{m.get('cam', 0.0):.6f}\t{m.get('shape', 0.0):.6f}\t"
                         f"{m.get('edge', 0.0):.6f}\t"
                         f"{m['grad']:.6f}\t"
-                        f"{m.get('cam_entropy', 0.0):.6f}\t"
-                        f"{m.get('adv_erase', 0.0):.6f}\n")
+                        f"{m.get('cam_entropy', 0.0):.6f}\n")
         print(f"  -> Loss history 저장: {loss_path}")

@@ -1,19 +1,15 @@
-"""ShapeQ ImageNet synthetic-data generator.
+"""ShapeQ synthetic-data generator without the auxiliary masked-view loss.
 
-CoarseToFineGenerator에 adaptive erase, CAM 제약, controlled local-shape
-objective를 추가한다. 공통 생성 인자는 shapeq_generator_config에서 가져온다.
+CoarseToFineGenerator에 CAM 제약과 controlled local-shape objective를
+추가한다. 공통 생성 인자는 shapeq_generator_config에서 가져온다.
 
 사용 예:
-    python shapeq_adaptive_erase.py \
+    python shapeq.py \
         --model_name resnet18 --dataset imagenet --target_class 281 \
         --resolutions 84,140,224 --iters_per_stage 1500,1500,2000 \
         --batch_size 8 --total_images 8 --seed 0 \
-        --use_shape_shuffle \
-        --use_cam_erasing --lambda_adv_erase 0.05 --cam_erase_ratio 0.2 \
-        --erase_k_max 3 --erase_conf_drop 0.6 --erase_conf_abs 0.1 \
-        --erase_start_conf 0.3 --erase_min_stage 1 --erase_every 1 \
-        --save_cam_vis --save_erased_cam \
-        --output_dir ./outputs/adaptive_erase/resnet18_cls281_seed0
+        --use_shape_shuffle --save_cam_vis \
+        --output_dir ./outputs/shapeq/resnet18_cls281_seed0
 """
 import torch
 
@@ -24,7 +20,6 @@ from shapeq_adaptive.common import AdaptiveCommonMixin
 from shapeq_adaptive.crop_consistency import CropConsistencyMixin
 from shapeq_adaptive.diagnostics import Stage3DiagnosticsMixin
 from shapeq_adaptive.edge import EdgeObjectiveMixin
-from shapeq_adaptive.erasing import AdaptiveErasingMixin
 from shapeq_adaptive.history import AdaptiveHistoryMixin
 from shapeq_adaptive.optimization import OptimizationLoopMixin
 from shapeq_adaptive.shape_views import ShapeViewMixin
@@ -33,21 +28,20 @@ from shapeq_adaptive.step_output import StepOutputMixin
 from shapeq_adaptive.visualization import AdaptiveVisualizationMixin
 
 
-class AdaptiveEraseGenerator(
+class ShapeQGenerator(
         AdaptiveCommonMixin,
         CamControlMixin,
         ShapeViewMixin,
         SoftCamMixin,
         Stage3DiagnosticsMixin,
         EdgeObjectiveMixin,
-        AdaptiveErasingMixin,
         CropConsistencyMixin,
         OptimizationLoopMixin,
         StepOutputMixin,
         AdaptiveVisualizationMixin,
         AdaptiveHistoryMixin,
         CoarseToFineGenerator):
-    """Adaptive erase, shape scheduling, CAM band loss를 적용한 생성기."""
+    """Shape scheduling과 CAM band loss를 적용한 생성기."""
 
 
     def __init__(self, args):
@@ -84,8 +78,6 @@ class AdaptiveEraseGenerator(
         self._last_shape_broken_gap = 0.0
         self._last_shape_part_satisfied_ratio = 0.0
         self._last_shape_broken_satisfied_ratio = 0.0
-        self._last_erase_margin = 0.0
-        self._last_erase_satisfied_ratio = 0.0
         self._last_crop_consistency_active = 0
         self._last_crop_consistency_agreement = 0.0
         self._last_crop_consistency_target_acc = 0.0
@@ -104,21 +96,6 @@ class AdaptiveEraseGenerator(
         self._last_stage3_multi_peak_ratio = float('nan')
         self._last_stage3_gradcam_height = 0
         self._last_stage3_gradcam_width = 0
-        self._last_stage3_residual_measured = 0
-        self._last_stage3_residual_valid_ratio = float('nan')
-        self._last_stage3_residual_spatial_valid_ratio = float('nan')
-        self._last_stage3_main_mask_area = float('nan')
-        self._last_stage3_clean_target_logit = float('nan')
-        self._last_stage3_erased_target_logit = float('nan')
-        self._last_stage3_clean_margin = float('nan')
-        self._last_stage3_erased_margin = float('nan')
-        self._last_stage3_margin_drop = float('nan')
-        self._last_stage3_residual_margin_ratio = float('nan')
-        self._last_stage3_residual_confidence_ratio = float('nan')
-        self._last_stage3_target_retained_ratio = float('nan')
-        self._last_stage3_residual_peak_shift = float('nan')
-        self._last_stage3_residual_peak_outside_ratio = float('nan')
-        self._last_stage3_residual_cam_outside_mass = float('nan')
 
 
     def optimize(self, batch_idx=0):
@@ -128,7 +105,6 @@ class AdaptiveEraseGenerator(
         self._reset_soft_cam_state()
         self._reset_cam_phase_state()
         self._reset_stage3_peak_state()
-        self._stage3_residual_records = []
         history = super().optimize(batch_idx=batch_idx)
         if getattr(self.args, 'cam_phase_auto_stop', False):
             if self._cam_refinement_active:
@@ -197,8 +173,7 @@ class AdaptiveEraseGenerator(
 
 
 def main():
-    """Preserve the historical script entry point."""
-    run(AdaptiveEraseGenerator)
+    run(ShapeQGenerator)
 
 
 if __name__ == '__main__':

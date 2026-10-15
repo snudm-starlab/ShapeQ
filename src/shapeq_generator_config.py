@@ -129,11 +129,6 @@ def parse_args():
     parser.add_argument('--lambda_shape', type=float, default=1.0)
     parser.add_argument('--patch_size', type=int, default=None)
 
-    # CAM-guided Adversarial Erasing
-    parser.add_argument('--use_cam_erasing', action='store_true')
-    parser.add_argument('--lambda_adv_erase', type=float, default=0.1)
-    parser.add_argument('--cam_erase_ratio', type=float, default=0.3)
-
     # Regularization
     parser.add_argument('--tanh_scale', type=float, default=3.0)
     parser.add_argument('--no_input_normalize', action='store_true')
@@ -143,18 +138,14 @@ def parse_args():
     parser.add_argument('--log_interval', type=int, default=10)
     parser.add_argument('--vis_interval', type=int, default=100)
 
-    # 실험/재현성 설정 (erasing A/B 비교용)
+    # 실험/재현성 설정
     parser.add_argument('--seed', type=int, default=None,
                         help='RNG seed 고정 (기본값: None). 지정 시 초기 latent·jitter가 '
-                             '결정적이 되어 erasing on/off A/B 비교가 공정해진다.')
+                             '결정적이 된다.')
     parser.add_argument('--save_cam_vis', action='store_true',
-                        help='vis_interval마다 CAM heatmap overlay 저장. '
-                             'erasing run에서는 erased 이미지/mask도 함께 저장')
+                        help='vis_interval마다 CAM heatmap overlay 저장')
     parser.add_argument('--cam_vis_alpha', type=float, default=0.5,
                         help='CAM overlay blend 비율 (기본값: 0.5)')
-    parser.add_argument('--save_erased_cam', action='store_true',
-                        help='erase 전/후 이미지의 CAM overlay를 둘 다 저장 '
-                             '(--save_cam_vis + erasing 활성 시)')
 
     args = parser.parse_args()
 

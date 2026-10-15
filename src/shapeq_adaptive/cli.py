@@ -22,25 +22,6 @@ def parse_args():
                     help='global batch 시작 index (inclusive; 분산 생성용)')
     ap.add_argument('--batch_end', type=int, default=None,
                     help='global batch 끝 index (exclusive; 분산 생성용)')
-    ap.add_argument('--erase_k_max', type=int, default=3,
-                    help='cascade 최대 round 수 (forward 폭주 방지 하드캡)')
-    ap.add_argument('--erase_conf_drop', type=float, default=0.6,
-                    help='정지 knee: p_k < erase_conf_drop * p_(k-1) 이면 stop')
-    ap.add_argument('--erase_conf_abs', type=float, default=0.1,
-                    help='정지 절대하한: 남은 confidence p_k < 이 값이면 stop')
-    ap.add_argument('--erase_round_decay', type=float, default=1.0,
-                    help='round별 loss 가중 감쇠(w_k = decay**k)')
-    ap.add_argument('--erase_loss_mode', choices=['ce', 'target_margin'],
-                    default='ce',
-                    help='ce=기존 erased CE, target_margin=판별 margin 달성 후 gradient 0')
-    ap.add_argument('--erase_margin', type=float, default=1.0,
-                    help='target_margin erase에서 target-vs-best-other logit margin')
-    ap.add_argument('--erase_start_conf', type=float, default=0.0,
-                    help='timing 게이트: clean confidence 가 이 값 이상일 때만 erase')
-    ap.add_argument('--erase_min_stage', type=int, default=0,
-                    help='timing 게이트: 이 stage 이상에서만 erase (coarse 배제)')
-    ap.add_argument('--erase_every', type=int, default=1,
-                    help='timing/비용: N iter 마다 cascade 수행')
     ap.add_argument('--shape_min_stage', type=int, default=0,
                     help='shape-shuffle를 적용하기 시작할 최소 stage index')
     ap.add_argument('--shape_warmup_iters', type=int, default=0,
@@ -126,7 +107,7 @@ def parse_args():
     ap.add_argument('--edge_multiscale_weight', type=float, default=0.5,
                     help='contour mode: 1x/2x/4x edge 일치 가중치')
     ap.add_argument('--use_soft_cam_edge', action='store_true',
-                    help='clean+erase CAM soft union 내부에서 contour를 계산')
+                    help='clean CAM soft mask 내부에서 contour를 계산')
     ap.add_argument('--soft_cam_threshold', type=float, default=0.35,
                     help='peak-normalized CAM의 soft foreground threshold')
     ap.add_argument('--soft_cam_temperature', type=float, default=0.12,
@@ -134,7 +115,7 @@ def parse_args():
     ap.add_argument('--soft_cam_dilation', type=int, default=15,
                     help='soft CAM 주변부 확장 kernel (0/1이면 비활성)')
     ap.add_argument('--soft_cam_ema_decay', type=float, default=0.8,
-                    help='이전 iteration erase-CAM union EMA decay')
+                    help='이전 iteration CAM mask EMA decay')
     ap.add_argument('--edge_background_weight', type=float, default=0.0,
                     help='soft CAM 외부 edge-ratio margin loss 가중치; '
                          '0이면 metric만 기록')
@@ -198,15 +179,6 @@ def parse_args():
                     help='peak count에 포함할 main-peak 대비 상대 강도')
     ap.add_argument('--stage3_peak_min_distance', type=float, default=0.25,
                     help='별개 peak로 인정할 정규화 최소 Euclidean 거리')
-    ap.add_argument('--use_stage3_residual_metrics', action='store_true',
-                    help='stage4 주 CAM 성분을 지운 뒤 target evidence와 '
-                         'stage3 CAM 이동을 metric-only로 측정')
-    ap.add_argument('--stage3_residual_cam_threshold', type=float, default=0.5,
-                    help='erasure 주 연결 성분을 선택할 stage4 CAM 상대 임계값')
-    ap.add_argument('--stage3_residual_dilation', type=int, default=0,
-                    help='주 연결 성분 image mask의 추가 dilation pixel 수')
-    ap.add_argument('--stage3_residual_mask_feather', type=int, default=7,
-                    help='erasure mask 경계 평균화 kernel 크기; 1이면 hard mask')
     ap.add_argument('--use_cam_anchor_grid', action='store_true',
                     help='clean CAM 무게중심을 nearest 3x3 safe anchor에 한 번 고정하고, '
                          'CAM-area ramp로 anchor compactness를 적용')
@@ -236,9 +208,9 @@ def parse_args():
         raise ValueError('--batch_start must be non-negative')
     if args.batch_end is not None and args.batch_end <= args.batch_start:
         raise ValueError('--batch_end must be greater than --batch_start')
-    if min(args.erase_margin, args.shape_margin,
-           args.shape_part_gap, args.shape_broken_gap) < 0:
-        raise ValueError('erase/shape margins and gaps must be non-negative')
+    if min(args.shape_margin, args.shape_part_gap,
+           args.shape_broken_gap) < 0:
+        raise ValueError('shape margins and gaps must be non-negative')
     if args.lambda_crop_consistency < 0:
         raise ValueError('--lambda_crop_consistency must be non-negative')
     if args.lambda_crop_consistency > 0:
@@ -362,19 +334,6 @@ def parse_args():
     if not 0 < args.stage3_peak_min_distance <= math.sqrt(2):
         raise ValueError(
             '--stage3_peak_min_distance must be in (0, sqrt(2)]')
-    if not 0 < args.stage3_residual_cam_threshold <= 1:
-        raise ValueError(
-            '--stage3_residual_cam_threshold must be in (0, 1]')
-    if args.stage3_residual_dilation < 0:
-        raise ValueError('--stage3_residual_dilation must be non-negative')
-    if args.stage3_residual_mask_feather <= 0:
-        raise ValueError(
-            '--stage3_residual_mask_feather must be positive')
-    if (args.use_stage3_residual_metrics
-            and not args.use_stage3_peak_metrics):
-        raise ValueError(
-            '--use_stage3_residual_metrics requires '
-            '--use_stage3_peak_metrics')
     if args.cam_phase_auto_stop:
         if args.lambda_cam_area <= 0:
             raise ValueError(
@@ -402,12 +361,7 @@ def run(generator_cls):
         raise ValueError(
             f'batch_end={batch_end} exceeds num_batches={num_batches}')
 
-    print(f"\n  [Adaptive Multi-Erase Mode]")
-    print(f"  k_max={args.erase_k_max}  conf_drop={args.erase_conf_drop}  "
-          f"conf_abs={args.erase_conf_abs}  round_decay={args.erase_round_decay}")
-    print(f"  erase_loss={args.erase_loss_mode}  margin={args.erase_margin}")
-    print(f"  start_conf={args.erase_start_conf}  min_stage={args.erase_min_stage}  "
-          f"every={args.erase_every}  round_ratio(cam_erase_ratio)={args.cam_erase_ratio}")
+    print(f"\n  [ShapeQ Mode]")
     print(f"  shape_min_stage={args.shape_min_stage}  "
           f"shape_warmup_iters={args.shape_warmup_iters}  "
           f"shape_ramp_iters={args.shape_ramp_iters}")
@@ -488,11 +442,6 @@ def run(generator_cls):
           f"every={args.stage3_peak_metric_every}  "
           f"count_threshold={args.stage3_peak_threshold}  "
           f"min_distance={args.stage3_peak_min_distance}")
-    print(f"  stage3_residual_metrics={args.use_stage3_residual_metrics}  "
-          f"cam_threshold={args.stage3_residual_cam_threshold}  "
-          f"dilation={args.stage3_residual_dilation}  "
-          f"feather={args.stage3_residual_mask_feather}  "
-          "(metric-only)")
     print(f"  cam_anchor_grid={args.use_cam_anchor_grid}  "
           f"anchors=nearest [1/3, 1/2, 2/3]^2  "
           f"selection=clean@stage{args.cam_area_min_stage}/"

@@ -21,14 +21,8 @@ class StepArtifacts:
     crop_consistency_weight: float
     shape_loss: Any
     shape_weight: float
-    adv_erase_loss: Any
     l2_loss: Any
     grad_norm: float
-    erase_rounds_mean: float
-    erase_rounds_min: int
-    erase_rounds_max: int
-    erase_active_start: int
-    erase_round_hist: list
 
 
 class StepOutputMixin:
@@ -46,14 +40,8 @@ class StepOutputMixin:
         crop_consistency_weight = step.crop_consistency_weight
         shape_loss = step.shape_loss
         shape_weight = step.shape_weight
-        adv_erase_loss = step.adv_erase_loss
         l2_loss = step.l2_loss
         grad_norm = step.grad_norm
-        erase_rounds_mean = step.erase_rounds_mean
-        erase_rounds_min = step.erase_rounds_min
-        erase_rounds_max = step.erase_rounds_max
-        erase_active_start = step.erase_active_start
-        erase_round_hist = step.erase_round_hist
         # 로깅
         if iteration % args.log_interval == 0:
             gt = labels.data.cpu().numpy()
@@ -73,22 +61,6 @@ class StepOutputMixin:
                     f"Edge: {edge_loss.item():.4f}"
                     f"(H={getattr(self, '_last_edge_entropy', 0):.2f}) | "
                 )
-            adv_erase_str = ""
-            if args.use_cam_erasing and args.lambda_adv_erase > 0:
-                hist_str = ','.join(
-                    f'{round_idx}:{count}'
-                    for round_idx, count in enumerate(erase_round_hist)
-                )
-                adv_erase_str = (
-                    f"AdvErase(mean={erase_rounds_mean:.2f},"
-                    f"range={erase_rounds_min}-{erase_rounds_max},"
-                    f"hist={hist_str}): {adv_erase_loss.item():.4f} | "
-                )
-                if getattr(args, 'erase_loss_mode', 'ce') == 'target_margin':
-                    adv_erase_str += (
-                        f"EraseMargin(mean={self._last_erase_margin:.3f},"
-                        f"sat={self._last_erase_satisfied_ratio:.2f}) | "
-                    )
             shape_str = ""
             if args.use_shape_shuffle and args.lambda_shape > 0:
                 shape_str = (
@@ -174,27 +146,6 @@ class StepOutputMixin:
                     )
                 else:
                     stage3_peak_str = "S3Peak: not-measured | "
-            stage3_residual_str = ""
-            if getattr(args, 'use_stage3_residual_metrics', False):
-                if self._last_stage3_residual_measured:
-                    stage3_residual_str = (
-                        f"S3Residual: valid="
-                        f"{self._last_stage3_residual_valid_ratio:.2f},"
-                        f"spatial="
-                        f"{self._last_stage3_residual_spatial_valid_ratio:.2f},"
-                        f"mask={self._last_stage3_main_mask_area:.3f},"
-                        f"margin={self._last_stage3_erased_margin:.3f},"
-                        f"ratio="
-                        f"{self._last_stage3_residual_margin_ratio:.3f},"
-                        f"keep={self._last_stage3_target_retained_ratio:.2f},"
-                        f"shift={self._last_stage3_residual_peak_shift:.3f},"
-                        f"outside="
-                        f"{self._last_stage3_residual_peak_outside_ratio:.2f},"
-                        f"mass="
-                        f"{self._last_stage3_residual_cam_outside_mass:.3f} | "
-                    )
-                else:
-                    stage3_residual_str = "S3Residual: not-measured | "
             print(f"[Stage{stage_idx} "
                   f"Iter {iteration:05d}] "
                   f"Loss: {total_loss.item():.4f} | "
@@ -219,14 +170,12 @@ class StepOutputMixin:
                   f"CCompact: {cam_compact_loss.item():.4f} | "
                   f"{cam_phase_str}"
                   f"{stage3_peak_str}"
-                  f"{stage3_residual_str}"
                   f"Anchor(w={getattr(self, '_last_cam_anchor_weight', 0):.2f},"
                   f"d={getattr(self, '_last_cam_anchor_distance', 0):.3f},"
                   f"max={getattr(self, '_last_cam_anchor_distance_max', 0):.3f}) | "
                   f"{edge_str}"
                   f"{crop_consistency_str}"
                   f"{shape_str}"
-                  f"{adv_erase_str}"
                   f"L2: {l2_loss.item():.4f} | "
                   f"Grad: {grad_norm:.6f} | "
                   f"Acc: {100*d_acc:.1f}%")
@@ -246,14 +195,8 @@ class StepOutputMixin:
         crop_consistency_weight = step.crop_consistency_weight
         shape_loss = step.shape_loss
         shape_weight = step.shape_weight
-        adv_erase_loss = step.adv_erase_loss
         l2_loss = step.l2_loss
         grad_norm = step.grad_norm
-        erase_rounds_mean = step.erase_rounds_mean
-        erase_rounds_min = step.erase_rounds_min
-        erase_rounds_max = step.erase_rounds_max
-        erase_active_start = step.erase_active_start
-        erase_round_hist = step.erase_round_hist
         return {
             'total': total_loss.item(),
             'onehot': onehot_loss.item(),
@@ -307,9 +250,6 @@ class StepOutputMixin:
                 self._last_shape_part_satisfied_ratio),
             'shape_broken_satisfied_ratio': (
                 self._last_shape_broken_satisfied_ratio),
-            'adv_erase': adv_erase_loss.item(),
-            'erase_margin': self._last_erase_margin,
-            'erase_satisfied_ratio': self._last_erase_satisfied_ratio,
             'l2': l2_loss.item(),
             'grad': grad_norm,
             'cam_entropy': getattr(self, '_last_cam_entropy', 0.0),
@@ -364,44 +304,4 @@ class StepOutputMixin:
                 self, '_last_stage3_gradcam_height', 0),
             'stage3_gradcam_width': getattr(
                 self, '_last_stage3_gradcam_width', 0),
-            'stage3_residual_measured': getattr(
-                self, '_last_stage3_residual_measured', 0),
-            'stage3_residual_valid_ratio': getattr(
-                self, '_last_stage3_residual_valid_ratio', float('nan')),
-            'stage3_residual_spatial_valid_ratio': getattr(
-                self, '_last_stage3_residual_spatial_valid_ratio',
-                float('nan')),
-            'stage3_main_mask_area': getattr(
-                self, '_last_stage3_main_mask_area', float('nan')),
-            'stage3_clean_target_logit': getattr(
-                self, '_last_stage3_clean_target_logit', float('nan')),
-            'stage3_erased_target_logit': getattr(
-                self, '_last_stage3_erased_target_logit', float('nan')),
-            'stage3_clean_margin': getattr(
-                self, '_last_stage3_clean_margin', float('nan')),
-            'stage3_erased_margin': getattr(
-                self, '_last_stage3_erased_margin', float('nan')),
-            'stage3_margin_drop': getattr(
-                self, '_last_stage3_margin_drop', float('nan')),
-            'stage3_residual_margin_ratio': getattr(
-                self, '_last_stage3_residual_margin_ratio', float('nan')),
-            'stage3_residual_confidence_ratio': getattr(
-                self, '_last_stage3_residual_confidence_ratio', float('nan')),
-            'stage3_target_retained_ratio': getattr(
-                self, '_last_stage3_target_retained_ratio', float('nan')),
-            'stage3_residual_peak_shift': getattr(
-                self, '_last_stage3_residual_peak_shift', float('nan')),
-            'stage3_residual_peak_outside_ratio': getattr(
-                self, '_last_stage3_residual_peak_outside_ratio',
-                float('nan')),
-            'stage3_residual_cam_outside_mass': getattr(
-                self, '_last_stage3_residual_cam_outside_mass', float('nan')),
-            # erase_rounds는 기존 consumer와의 호환을 위해 평균값으로 유지하고,
-            # 분포를 복원할 수 있도록 추가 필드를 제공한다.
-            'erase_rounds': erase_rounds_mean,
-            'erase_rounds_mean': erase_rounds_mean,
-            'erase_rounds_min': erase_rounds_min,
-            'erase_rounds_max': erase_rounds_max,
-            'erase_active_start': erase_active_start,
-            'erase_round_hist': ','.join(map(str, erase_round_hist)),
         }

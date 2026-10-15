@@ -542,54 +542,11 @@ class OptimizationLoopMixin:
                 self._last_shape_active = int(labels.shape[0])
                 (shape_weight * shape_loss).backward()
 
-        # ── Backward pass 3: [교체] confidence-gated cascade erasing ──
-        # timing 게이트: (1) stage 게이트 (2) N iter 마다 (3) clean confidence 임계
-        adv_erase_loss = torch.zeros(1, device=self.device)
-        erase_round_counts = torch.zeros(
-            labels.shape[0], dtype=torch.long, device=labels.device)
-        erase_active_start = 0
-        self._last_erase_margin = 0.0
-        self._last_erase_satisfied_ratio = 0.0
-        if args.use_cam_erasing and args.lambda_adv_erase > 0:
-            # erase를 실행하지 않은 iteration에 이전 시각화가
-            # 재사용되지 않도록 매번 초기화한다.
-            self._last_erased_image = None
-            self._last_erase_mask = None
-            schedule_gate = (
-                stage_idx >= int(getattr(args, 'erase_min_stage', 0))
-                and iteration % max(
-                    1, int(getattr(args, 'erase_every', 1))) == 0
-            )
-            if schedule_gate:
-                # confidence를 배치 평균으로 축약하지 않는다. 각 샘플이
-                # start_conf를 넘었을 때만 자신의 erase cascade를 시작한다.
-                clean_conf = F.softmax(output, dim=1).gather(
-                    1, labels.unsqueeze(1)).squeeze(1).detach()
-                initial_active = clean_conf >= float(
-                    getattr(args, 'erase_start_conf', 0.0))
-                erase_active_start = int(initial_active.sum().item())
-                if initial_active.any().item():
-                    adv_val, erase_round_counts = self._adaptive_cascade_erase(
-                        latent, labels, initial_active, clean_conf)
-                else:
-                    adv_val = 0.0
-                adv_erase_loss = torch.tensor(adv_val, device=self.device)
-
-        # Cascade에서 발견한 round CAM까지 포함한 union은 다음 iteration의
-        # edge mask에 사용한다. 같은 iteration에 되먹임하지 않아 안정적이다.
+        # 현재 iteration의 clean CAM mask를 다음 iteration용 EMA에 반영한다.
         self._finalize_soft_cam_union()
 
-        erase_rounds_mean = erase_round_counts.float().mean().item()
-        erase_rounds_min = int(erase_round_counts.min().item())
-        erase_rounds_max = int(erase_round_counts.max().item())
-        erase_round_hist = torch.bincount(
-            erase_round_counts,
-            minlength=int(getattr(args, 'erase_k_max', 3)) + 1,
-        ).detach().cpu().tolist()
-
         total_loss = (main_loss.detach()
-                      + shape_weight * shape_loss.detach()
-                      + args.lambda_adv_erase * adv_erase_loss.detach())
+                      + shape_weight * shape_loss.detach())
 
         # Gradient clipping (NaN-safe)
         grad_norm = 0.0
@@ -601,8 +558,8 @@ class OptimizationLoopMixin:
             elif grad_norm > 1.0:
                 latent.grad.mul_(1.0 / grad_norm)
 
-        # Objective와 완전히 분리된 clean-image 진단이다. Main/shape/
-        # erase gradient가 모두 계산된 후 실행해 학습용 CAM state를
+        # Objective와 완전히 분리된 clean-image 진단이다. Main/shape
+        # gradient가 모두 계산된 후 실행해 학습용 CAM state를
         # 덮어써도 현 iteration의 objective에 영향을 주지 않는다.
         peak_every = max(
             1, int(getattr(args, 'stage3_peak_metric_every', 10)))
@@ -627,14 +584,8 @@ class OptimizationLoopMixin:
             crop_consistency_weight=crop_consistency_weight,
             shape_loss=shape_loss,
             shape_weight=shape_weight,
-            adv_erase_loss=adv_erase_loss,
             l2_loss=l2_loss,
             grad_norm=grad_norm,
-            erase_rounds_mean=erase_rounds_mean,
-            erase_rounds_min=erase_rounds_min,
-            erase_rounds_max=erase_rounds_max,
-            erase_active_start=erase_active_start,
-            erase_round_hist=erase_round_hist,
         )
         self._log_iteration(step, args, labels, stage_idx, iteration)
         return self._build_history_record(step)

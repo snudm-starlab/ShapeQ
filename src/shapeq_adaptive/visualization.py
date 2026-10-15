@@ -81,7 +81,7 @@ class AdaptiveVisualizationMixin:
         if getattr(self.args, 'use_stage3_peak_metrics', False):
             with torch.no_grad():
                 image = self._latent_to_image(latent)
-            gradcam, peak_metrics, rank_map, residual = (
+            gradcam, peak_metrics, rank_map = (
                 self._clean_stage3_peak_diagnostic(image, labels))
             gradcam_up = F.interpolate(
                 gradcam.unsqueeze(1), size=image.shape[-2:],
@@ -120,54 +120,6 @@ class AdaptiveVisualizationMixin:
                     cam_dir, f'stage3_peakoverlay_iter{iteration:05d}.png'),
                 nrow=8, padding=2,
             )
-            if residual is not None:
-                erase_mask = residual['erase_mask'].cpu()
-                erased_vis = self._normalize_for_save(
-                    residual['erased_image'])
-                residual_gradcam = residual['gradcam']
-                residual_up = F.interpolate(
-                    residual_gradcam.unsqueeze(1),
-                    size=image.shape[-2:], mode='bilinear',
-                    align_corners=False,
-                ).squeeze(1)
-                residual_heat = self._colorize_cam(residual_up).cpu()
-                residual_overlay = (
-                    0.5 * erased_vis + 0.5 * residual_heat).clamp(0, 1)
-
-                residual_peak_map = torch.zeros_like(residual_gradcam)
-                residual_peak_map.flatten(1).scatter_(
-                    1, residual['peak_indices'].unsqueeze(1), 1.0)
-                residual_peak_marker = F.interpolate(
-                    residual_peak_map.unsqueeze(1),
-                    size=image.shape[-2:], mode='nearest').cpu()
-                marker_rgb = torch.zeros_like(residual_overlay)
-                marker_rgb[:, 1:2] = residual_peak_marker
-                residual_peak_overlay = (
-                    residual_overlay * (1.0 - 0.7 * residual_peak_marker)
-                    + marker_rgb * (0.7 * residual_peak_marker)
-                ).clamp(0, 1)
-
-                save_image(
-                    erase_mask.expand(-1, 3, -1, -1),
-                    os.path.join(
-                        cam_dir,
-                        f'stage3_mainregion_mask_iter{iteration:05d}.png'),
-                    nrow=8, padding=2,
-                )
-                save_image(
-                    erased_vis,
-                    os.path.join(
-                        cam_dir,
-                        f'stage3_mainregion_erased_iter{iteration:05d}.png'),
-                    nrow=8, padding=2,
-                )
-                save_image(
-                    residual_peak_overlay,
-                    os.path.join(
-                        cam_dir,
-                        f'stage3_residual_camoverlay_iter{iteration:05d}.png'),
-                    nrow=8, padding=2,
-                )
             print(
                 "  -> Stage3 peak 진단 저장: "
                 f"peaks={peak_metrics['peak_count']:.2f}, "
@@ -175,18 +127,4 @@ class AdaptiveVisualizationMixin:
                 f"distance={peak_metrics['secondary_distance']:.3f}, "
                 f"multi={peak_metrics['multi_peak_ratio']:.2f}"
             )
-            if residual is not None:
-                residual_metrics = residual['metrics']
-                print(
-                    "  -> Stage3 residual 진단 저장: "
-                    f"mask={residual_metrics['main_mask_area']:.3f}, "
-                    f"margin_ratio="
-                    f"{residual_metrics['residual_margin_ratio']:.3f}, "
-                    f"target_keep="
-                    f"{residual_metrics['target_retained_ratio']:.2f}, "
-                    f"peak_outside="
-                    f"{residual_metrics['residual_peak_outside_ratio']:.2f}, "
-                    f"outside_mass="
-                    f"{residual_metrics['residual_cam_outside_mass']:.3f}"
-                )
 

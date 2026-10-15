@@ -5,7 +5,7 @@ import os
 
 class AdaptiveHistoryMixin:
     def _save_loss_history(self, loss_history, batch_idx=0):
-        """Adaptive erase 샘플별 round 분포를 포함한 TSV를 저장한다."""
+        """Optimization history를 TSV로 저장한다."""
         loss_path = os.path.join(
             self.args.output_dir,
             f'loss_history_batch{batch_idx:04d}.txt',
@@ -26,10 +26,7 @@ class AdaptiveHistoryMixin:
                 "crop_consistency\tcrop_consistency_weight\t"
                 "crop_consistency_active\tcrop_consistency_agreement\t"
                 "crop_consistency_target_acc\t"
-                "edge\tgrad\tcam_entropy\tadv_erase\t"
-                "erase_margin\terase_satisfied_ratio\t"
-                "erase_rounds_mean\terase_rounds_min\terase_rounds_max\t"
-                "erase_active_start\terase_round_hist\t"
+                "edge\tgrad\tcam_entropy\t"
                 "edge_direction\tedge_isolation\tedge_multiscale\t"
                 "soft_cam_area\tedge_background_ratio\t"
                 "edge_background_loss\tcam_area\tcam_compact\t"
@@ -49,21 +46,7 @@ class AdaptiveHistoryMixin:
                 "stage3_second_peak_ratio\t"
                 "stage3_secondary_distance\t"
                 "stage3_multi_peak_ratio\t"
-                "stage3_gradcam_height\tstage3_gradcam_width\t"
-                "stage3_residual_measured\t"
-                "stage3_residual_valid_ratio\t"
-                "stage3_residual_spatial_valid_ratio\t"
-                "stage3_main_mask_area\t"
-                "stage3_clean_target_logit\t"
-                "stage3_erased_target_logit\t"
-                "stage3_clean_margin\tstage3_erased_margin\t"
-                "stage3_margin_drop\t"
-                "stage3_residual_margin_ratio\t"
-                "stage3_residual_confidence_ratio\t"
-                "stage3_target_retained_ratio\t"
-                "stage3_residual_peak_shift\t"
-                "stage3_residual_peak_outside_ratio\t"
-                "stage3_residual_cam_outside_mass\n"
+                "stage3_gradcam_height\tstage3_gradcam_width\n"
             )
             for m in loss_history:
                 f.write(
@@ -98,14 +81,6 @@ class AdaptiveHistoryMixin:
                     f"{m.get('crop_consistency_target_acc', 0.0):.6f}\t"
                     f"{m.get('edge', 0.0):.6f}\t{m['grad']:.6f}\t"
                     f"{m.get('cam_entropy', 0.0):.6f}\t"
-                    f"{m.get('adv_erase', 0.0):.6f}\t"
-                    f"{m.get('erase_margin', 0.0):.6f}\t"
-                    f"{m.get('erase_satisfied_ratio', 0.0):.6f}\t"
-                    f"{m.get('erase_rounds_mean', 0.0):.6f}\t"
-                    f"{m.get('erase_rounds_min', 0)}\t"
-                    f"{m.get('erase_rounds_max', 0)}\t"
-                    f"{m.get('erase_active_start', 0)}\t"
-                    f"{m.get('erase_round_hist', '')}\t"
                     f"{m.get('edge_direction', 0.0):.6f}\t"
                     f"{m.get('edge_isolation', 0.0):.6f}\t"
                     f"{m.get('edge_multiscale', 0.0):.6f}\t"
@@ -140,52 +115,6 @@ class AdaptiveHistoryMixin:
                     f"{m.get('stage3_secondary_distance', float('nan')):.6f}\t"
                     f"{m.get('stage3_multi_peak_ratio', float('nan')):.6f}\t"
                     f"{m.get('stage3_gradcam_height', 0)}\t"
-                    f"{m.get('stage3_gradcam_width', 0)}\t"
-                    f"{m.get('stage3_residual_measured', 0)}\t"
-                    f"{m.get('stage3_residual_valid_ratio', float('nan')):.6f}\t"
-                    f"{m.get('stage3_residual_spatial_valid_ratio', float('nan')):.6f}\t"
-                    f"{m.get('stage3_main_mask_area', float('nan')):.6f}\t"
-                    f"{m.get('stage3_clean_target_logit', float('nan')):.6f}\t"
-                    f"{m.get('stage3_erased_target_logit', float('nan')):.6f}\t"
-                    f"{m.get('stage3_clean_margin', float('nan')):.6f}\t"
-                    f"{m.get('stage3_erased_margin', float('nan')):.6f}\t"
-                    f"{m.get('stage3_margin_drop', float('nan')):.6f}\t"
-                    f"{m.get('stage3_residual_margin_ratio', float('nan')):.6f}\t"
-                    f"{m.get('stage3_residual_confidence_ratio', float('nan')):.6f}\t"
-                    f"{m.get('stage3_target_retained_ratio', float('nan')):.6f}\t"
-                    f"{m.get('stage3_residual_peak_shift', float('nan')):.6f}\t"
-                    f"{m.get('stage3_residual_peak_outside_ratio', float('nan')):.6f}\t"
-                    f"{m.get('stage3_residual_cam_outside_mass', float('nan')):.6f}\n"
+                    f"{m.get('stage3_gradcam_width', 0)}\n"
                 )
         print(f"  -> Loss history 저장: {loss_path}")
-
-        residual_records = getattr(self, '_stage3_residual_records', [])
-        if residual_records:
-            residual_path = os.path.join(
-                self.args.output_dir,
-                f'stage3_residual_history_batch{batch_idx:04d}.tsv',
-            )
-            residual_columns = [
-                'stage', 'resolution', 'iteration', 'sample', 'label',
-                'valid', 'spatial_valid', 'main_mask_area', 'clean_target_logit',
-                'erased_target_logit', 'clean_target_probability',
-                'erased_target_probability', 'clean_margin',
-                'erased_margin', 'margin_drop', 'residual_margin_ratio',
-                'confidence_ratio', 'target_retained',
-                'residual_peak_shift', 'residual_peak_outside',
-                'residual_cam_outside_mass',
-            ]
-            with open(residual_path, 'w') as residual_file:
-                residual_file.write('\t'.join(residual_columns) + '\n')
-                for record in residual_records:
-                    values = []
-                    for column in residual_columns:
-                        value = record[column]
-                        if column in {
-                                'stage', 'resolution', 'iteration',
-                                'sample', 'label'}:
-                            values.append(str(int(value)))
-                        else:
-                            values.append(f'{float(value):.6f}')
-                    residual_file.write('\t'.join(values) + '\n')
-            print(f"  -> Stage3 residual history 저장: {residual_path}")

@@ -72,16 +72,6 @@ class SoftCamMixin:
         self._last_soft_cam_area = edge_mask.mean().item()
         return edge_mask.detach()
 
-    def _accumulate_soft_cam_round(self, cam, sample_indices, image_size):
-        """유효한 erase round CAM을 원래 배치 위치의 soft union에 누적."""
-        if (not getattr(self.args, 'use_soft_cam_edge', False)
-                or self._soft_cam_current_union is None):
-            return
-        round_mask = self._cam_to_soft_image_mask(cam, image_size)
-        previous = self._soft_cam_current_union.index_select(0, sample_indices)
-        self._soft_cam_current_union[sample_indices] = torch.maximum(
-            previous, round_mask)
-
     def _finalize_soft_cam_union(self):
         """이번 iteration union을 EMA에 저장해 다음 iteration에서 사용."""
         current = self._soft_cam_current_union
