@@ -10,3 +10,4 @@ the original training images.
    :maxdepth: 2
 
    installation
+   quickstart
