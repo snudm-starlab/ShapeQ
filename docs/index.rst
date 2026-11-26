@@ -11,3 +11,4 @@ the original training images.
 
    installation
    quickstart
+   generation
