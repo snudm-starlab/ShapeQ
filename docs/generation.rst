@@ -30,6 +30,6 @@ The classification loss rewards images that the teacher assigns to the target
 label. Batch normalization matching compares teacher activations on the
 synthetic batch with the running statistics stored in the pretrained model.
 Total variation, latent regularization, class activation map (CAM), and edge
-losses provide additional constraints. Optional shape shuffle compares a
-spatially perturbed view with the original optimization objective and is
-enabled with ``--use_shape_shuffle``.
+losses provide additional constraints. Enable the optional shape loss with
+``--use_shape_shuffle`` to use teacher predictions on spatially perturbed
+views during optimization. See :doc:`cli` for the main controls.

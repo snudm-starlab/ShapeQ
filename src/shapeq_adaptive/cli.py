@@ -2,7 +2,6 @@
 
 import argparse
 import math
-import sys
 
 
 # ==============================================================================
@@ -10,9 +9,7 @@ import sys
 # ==============================================================================
 
 def parse_args():
-    """adaptive 전용 인자를 sys.argv 에서 먼저 떼어내고, 나머지는
-    multistage wrapper 의 parse_args 로 처리한 뒤 두 결과를 합친다.
-    (원본 wrapper 를 수정하지 않기 위한 방식)"""
+    """Parse ShapeQ options before applying the shared generator defaults."""
     # Base parser로 넘길 옵션(예: --lambda_cam)이 adaptive 전용 옵션
     # (--lambda_cam_area)의 축약형으로 잘못 소비되지 않도록 abbreviation을 끈다.
     ap = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
@@ -183,11 +180,12 @@ def parse_args():
                     help='clean CAM 무게중심을 nearest 3x3 safe anchor에 한 번 고정하고, '
                          'CAM-area ramp로 anchor compactness를 적용')
     adaptive_ns, remaining = ap.parse_known_args()
-    sys.argv = [sys.argv[0]] + remaining
 
-    # 나머지 인자는 multistage wrapper 의 parser 로 (dataset 기본값/검증 포함)
     from shapeq_generator_config import parse_args as base_parse_args
-    args = base_parse_args()
+
+    # Combine the parsers for help while keeping their parsing rules separate.
+    help_parent = ap if '-h' in remaining or '--help' in remaining else None
+    args = base_parse_args(remaining, help_parent=help_parent)
     for key, val in vars(adaptive_ns).items():
         setattr(args, key, val)
     try:

@@ -1,0 +1,38 @@
+Command-line options
+====================
+
+Run the ShapeQ entry point from the repository root to see the shared
+generator options alongside the ShapeQ-specific options:
+
+.. code-block:: shell
+
+   python src/shapeq.py --help
+
+The options below cover the main controls for an ImageNet generation run.
+See :doc:`quickstart` for a complete command.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 37 63
+
+   * - Option
+     - Purpose
+   * - ``--dataset``, ``--model_name``
+     - Select the dataset settings and the pretrained teacher.
+   * - ``--resolutions``, ``--iters_per_stage``
+     - Set one latent resolution and iteration budget per stage.
+   * - ``--target_class``
+     - Set a zero-based class ID for every image. Use ``-1`` to generate
+       images across classes.
+   * - ``--batch_size``, ``--total_images``
+     - Set the batch size and requested sample count. Choose an exact
+       multiple of the batch size for an exact output count.
+   * - ``--use_shape_shuffle``, ``--shape_loss_mode``
+     - Enable the shape loss and choose how teacher predictions are evaluated
+       on perturbed views.
+   * - ``--lambda_cam_area``, ``--cam_area_min``, ``--cam_area_max``
+     - Set the weight and target band for the soft CAM area constraint.
+       A weight of ``0`` disables this constraint.
+   * - ``--seed``, ``--output_dir``, ``--save_cam_vis``
+     - Set the random seed, choose where to save outputs, and enable CAM
+       visualization.

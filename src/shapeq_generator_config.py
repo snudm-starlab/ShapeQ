@@ -69,9 +69,10 @@ def parse_csv_float(s):
     return [float(x.strip()) for x in s.split(',') if x.strip()]
 
 
-def parse_args():
+def parse_args(argv=None, *, help_parent=None):
     parser = argparse.ArgumentParser(
         description="Multi-Stage Synthetic Image Generator (Coarse-to-Fine, N stages)",
+        parents=[help_parent] if help_parent is not None else [],
     )
 
     # 기본
@@ -147,7 +148,7 @@ def parse_args():
     parser.add_argument('--cam_vis_alpha', type=float, default=0.5,
                         help='CAM overlay blend 비율 (기본값: 0.5)')
 
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     # Dataset 기본값 적용
     defaults = MULTISTAGE_DEFAULTS[args.dataset]
