@@ -13,3 +13,4 @@ the original training images.
    quickstart
    generation
    cli
+   reproducibility
