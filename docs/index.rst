@@ -14,3 +14,4 @@ the original training images.
    generation
    cli
    reproducibility
+   composition_diagnostics
