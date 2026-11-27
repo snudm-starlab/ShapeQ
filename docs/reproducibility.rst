@@ -33,3 +33,30 @@ and requires ``--total_images`` to be divisible by ``--batch_size``.
 The individual images under the two ``final/`` directories can be collected
 together. Their ``img`` suffixes keep the global image indices, from
 ``img000000`` through ``img000007`` in this example.
+
+Start two experiments from the same latent
+------------------------------------------
+
+For a controlled comparison of later-stage objectives, save the state at the
+end of stage 0 and load it in each comparison run. The checkpoint contains the
+labels and the latent after its transition to stage 1. ShapeQ creates a new
+optimizer for stage 1 and initializes the random streams from the run seed.
+
+Add ``--save_stage0_state`` to the :doc:`quickstart` command and update its
+``--output_dir`` to save the reference images to a dedicated directory.
+
+.. code-block:: shell
+
+   --save_stage0_state outputs/shapeq/shared/stage0.pt \
+   --output_dir outputs/shapeq/reference_full
+
+In both comparison runs, use the same seed, teacher, batch size, and stage
+schedule as the checkpoint run. Replace the save option with
+``--load_stage0_state outputs/shapeq/shared/stage0.pt`` and give each run a
+distinct ``--output_dir``. Pass the base checkpoint path in both commands.
+ShapeQ appends the global batch index to the filename, such as
+``stage0_batch0.pt`` for batch 0.
+
+Compare two runs that both load the checkpoint. Loading restarts the seeded
+random streams at the start of the resumed run, so its later-stage jitter
+sequence can differ from a run that goes through stage 0 first.
