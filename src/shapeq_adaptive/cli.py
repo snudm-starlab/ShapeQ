@@ -29,6 +29,8 @@ def parse_args():
                     help='first stage eligible for CAM erasing (zero-based)')
     ap.add_argument('--erase_every', type=int, default=1,
                     help='apply CAM erasing every N iterations of eligible stages')
+    ap.add_argument('--erase_start_conf', type=float, default=0.0,
+                    help='minimum target confidence before a sample is erased')
     ap.add_argument('--shape_min_stage', type=int, default=0,
                     help='shape-shuffle를 적용하기 시작할 최소 stage index')
     ap.add_argument('--shape_warmup_iters', type=int, default=0,
@@ -224,6 +226,8 @@ def parse_args():
         raise ValueError('--erase_min_stage must select an existing stage')
     if args.erase_every < 1:
         raise ValueError('--erase_every must be positive')
+    if not 0 <= args.erase_start_conf <= 1:
+        raise ValueError('--erase_start_conf must be in [0, 1]')
     if min(args.shape_margin, args.shape_part_gap,
            args.shape_broken_gap) < 0:
         raise ValueError('shape margins and gaps must be non-negative')

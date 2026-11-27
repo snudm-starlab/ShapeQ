@@ -548,10 +548,11 @@ class OptimizationLoopMixin:
                 and args.lambda_adv_erase > 0
                 and stage_idx >= args.erase_min_stage
                 and iteration % args.erase_every == 0):
-            adv_erase_loss = self._compute_cam_erasing_loss(latent, labels)
-            weighted_erase_loss = args.lambda_adv_erase * adv_erase_loss
-            weighted_erase_loss.backward()
-            total_loss += weighted_erase_loss.detach()
+            adv_erase_loss = self._compute_cam_erasing_loss(latent, labels, output)
+            if adv_erase_loss is not None:
+                weighted_erase_loss = args.lambda_adv_erase * adv_erase_loss
+                weighted_erase_loss.backward()
+                total_loss += weighted_erase_loss.detach()
 
         # Carry the current clean CAM mask forward to the next iteration.
         self._finalize_soft_cam_union()

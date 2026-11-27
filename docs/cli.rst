@@ -39,6 +39,9 @@ See :doc:`quickstart` for a complete command.
    * - ``--erase_min_stage``, ``--erase_every``
      - Select the first eligible stage and the iteration interval. Stage and
        iteration indices start at zero, and the interval restarts each stage.
+   * - ``--erase_start_conf``
+     - Require a minimum target-class probability on the main teacher view
+       before erasing a sample. The default of ``0`` admits the whole batch.
    * - ``--seed``, ``--output_dir``, ``--save_cam_vis``
      - Set the random seed, choose where to save outputs, and enable CAM
        visualization.
