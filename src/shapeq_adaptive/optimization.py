@@ -544,7 +544,10 @@ class OptimizationLoopMixin:
 
         total_loss = (main_loss.detach()
                       + shape_weight * shape_loss.detach())
-        if getattr(args, 'use_cam_erasing', False) and args.lambda_adv_erase > 0:
+        if (getattr(args, 'use_cam_erasing', False)
+                and args.lambda_adv_erase > 0
+                and stage_idx >= args.erase_min_stage
+                and iteration % args.erase_every == 0):
             adv_erase_loss = self._compute_cam_erasing_loss(latent, labels)
             weighted_erase_loss = args.lambda_adv_erase * adv_erase_loss
             weighted_erase_loss.backward()

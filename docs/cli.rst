@@ -33,6 +33,12 @@ See :doc:`quickstart` for a complete command.
    * - ``--lambda_cam_area``, ``--cam_area_min``, ``--cam_area_max``
      - Set the weight and target band for the soft CAM area constraint.
        A weight of ``0`` disables this constraint.
+   * - ``--use_cam_erasing``, ``--lambda_adv_erase``, ``--cam_erase_ratio``
+     - Enable the masked-view objective and set its weight and mask fraction.
+       Erasing is disabled by default.
+   * - ``--erase_min_stage``, ``--erase_every``
+     - Select the first eligible stage and the iteration interval. Stage and
+       iteration indices start at zero, and the interval restarts each stage.
    * - ``--seed``, ``--output_dir``, ``--save_cam_vis``
      - Set the random seed, choose where to save outputs, and enable CAM
        visualization.

@@ -25,6 +25,10 @@ def parse_args():
                     help='weight of the masked-view objective')
     ap.add_argument('--cam_erase_ratio', type=float, default=0.3,
                     help='fraction of the highest-CAM pixels to mask')
+    ap.add_argument('--erase_min_stage', type=int, default=0,
+                    help='first stage eligible for CAM erasing (zero-based)')
+    ap.add_argument('--erase_every', type=int, default=1,
+                    help='apply CAM erasing every N iterations of eligible stages')
     ap.add_argument('--shape_min_stage', type=int, default=0,
                     help='shape-shuffle를 적용하기 시작할 최소 stage index')
     ap.add_argument('--shape_warmup_iters', type=int, default=0,
@@ -216,6 +220,10 @@ def parse_args():
         raise ValueError('--lambda_adv_erase must be finite and non-negative')
     if not 0 < args.cam_erase_ratio < 1:
         raise ValueError('--cam_erase_ratio must be in (0, 1)')
+    if not 0 <= args.erase_min_stage < len(args.resolutions):
+        raise ValueError('--erase_min_stage must select an existing stage')
+    if args.erase_every < 1:
+        raise ValueError('--erase_every must be positive')
     if min(args.shape_margin, args.shape_part_gap,
            args.shape_broken_gap) < 0:
         raise ValueError('shape margins and gaps must be non-negative')
