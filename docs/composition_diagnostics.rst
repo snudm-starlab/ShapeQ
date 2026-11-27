@@ -18,6 +18,15 @@ grid instead, replace ``--input_dir`` with ``--grid_image`` and supply
 ``--grid_count`` and a common ``--target_class`` for its images. Match
 ``--model_name`` to the teacher that generated the input images.
 
+The Bash launcher also accepts these settings through environment variables.
+Set ``TARGET_CLASS=-1`` to read class IDs from individual filenames.
+
+.. code-block:: shell
+
+   INPUT_DIR=outputs/shapeq/quickstart/final TARGET_CLASS=-1 \
+     OUT=outputs/shapeq/quickstart_composition \
+     bash src/scripts/adaptive_erase/run_composition_diagnostic.sh
+
 Read the results
 ----------------
 
