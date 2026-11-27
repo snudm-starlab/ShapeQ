@@ -17,3 +17,4 @@ the original training images.
    cam_erasing
    composition_diagnostics
    shape_diagnostics
+   frequency_analysis
