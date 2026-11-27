@@ -49,6 +49,8 @@ class ShapeQGenerator(
     def __init__(self, args):
         super().__init__(args)
         self._erase_jitter_gen = None
+        self._last_erased_image = None
+        self._last_erase_mask = None
         if getattr(args, 'cam_phase_auto_stop', False):
             if int(args.cam_area_min_stage) >= len(self.stages):
                 raise ValueError(

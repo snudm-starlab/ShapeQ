@@ -546,6 +546,8 @@ class OptimizationLoopMixin:
                       + shape_weight * shape_loss.detach())
         adv_erase_loss = None
         erase_active_start = 0
+        self._last_erased_image = None
+        self._last_erase_mask = None
         if (getattr(args, 'use_cam_erasing', False)
                 and args.lambda_adv_erase > 0
                 and stage_idx >= args.erase_min_stage

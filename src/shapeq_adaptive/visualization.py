@@ -10,7 +10,7 @@ from torchvision.utils import save_image
 class AdaptiveVisualizationMixin:
     def _save_cam_visualization(self, latent, labels, stage_idx, resolution,
                                 iteration):
-        """기존 CAM과 foreground-shuffle/soft-union 진단 이미지를 저장."""
+        """Save CAM maps and previews of the auxiliary views."""
         super()._save_cam_visualization(
             latent, labels, stage_idx, resolution, iteration)
         cam_dir = os.path.join(
@@ -19,6 +19,36 @@ class AdaptiveVisualizationMixin:
             'cam',
         )
         os.makedirs(cam_dir, exist_ok=True)
+        if self._last_erased_image is not None:
+            erased = self._last_erased_image
+            # The legacy save path normalizes CPU tensors in-place.
+            preview = erased.clone() if self.args.no_input_normalize else erased
+            keep_mask = self._last_erase_mask.detach().cpu().float()
+            save_image(
+                self._normalize_for_save(preview),
+                os.path.join(cam_dir, f'erased_iter{iteration:05d}.png'),
+                nrow=8, padding=2,
+            )
+            save_image(
+                keep_mask.expand(-1, 3, -1, -1),
+                os.path.join(cam_dir, f'mask_iter{iteration:05d}.png'),
+                nrow=8, padding=2,
+            )
+            if getattr(self.args, 'save_erased_cam', False):
+                cam_input = erased.clone() if self.args.no_input_normalize else erased
+                overlay, heat, _ = self._compute_cam_overlay(
+                    cam_input, labels, self.args.cam_vis_alpha,
+                )
+                save_image(
+                    overlay,
+                    os.path.join(cam_dir, f'erased_camoverlay_iter{iteration:05d}.png'),
+                    nrow=8, padding=2,
+                )
+                save_image(
+                    heat,
+                    os.path.join(cam_dir, f'erased_camheat_iter{iteration:05d}.png'),
+                    nrow=8, padding=2,
+                )
         if self._last_shape_shuffled_image is not None:
             shuffled_vis = self._normalize_for_save(
                 self._last_shape_shuffled_image)

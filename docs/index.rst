@@ -14,4 +14,5 @@ the original training images.
    generation
    cli
    reproducibility
+   cam_erasing
    composition_diagnostics

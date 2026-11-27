@@ -42,6 +42,9 @@ See :doc:`quickstart` for a complete command.
    * - ``--erase_start_conf``
      - Require a minimum target-class probability on the main teacher view
        before erasing a sample. The default of ``0`` admits the whole batch.
+   * - ``--save_erased_cam``
+     - Save the erased view's CAM overlay and heatmap. See :doc:`cam_erasing`
+       for the required options and example outputs.
    * - ``--seed``, ``--output_dir``, ``--save_cam_vis``
      - Set the random seed, choose where to save outputs, and enable CAM
        visualization.
