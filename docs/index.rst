@@ -16,3 +16,4 @@ the original training images.
    reproducibility
    cam_erasing
    composition_diagnostics
+   shape_diagnostics
