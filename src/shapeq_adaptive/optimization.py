@@ -546,13 +546,14 @@ class OptimizationLoopMixin:
                       + shape_weight * shape_loss.detach())
         adv_erase_loss = None
         erase_active_start = 0
+        erase_margins = None
         self._last_erased_image = None
         self._last_erase_mask = None
         if (getattr(args, 'use_cam_erasing', False)
                 and args.lambda_adv_erase > 0
                 and stage_idx >= args.erase_min_stage
                 and iteration % args.erase_every == 0):
-            adv_erase_loss, erase_active_start = (
+            adv_erase_loss, erase_active_start, erase_margins = (
                 self._compute_cam_erasing_loss(latent, labels, output))
             if adv_erase_loss is not None:
                 weighted_erase_loss = args.lambda_adv_erase * adv_erase_loss
@@ -599,6 +600,11 @@ class OptimizationLoopMixin:
             adv_erase_loss=(adv_erase_loss.detach().item()
                             if adv_erase_loss is not None else 0.0),
             erase_active_start=erase_active_start,
+            erase_margin=(erase_margins.mean().item()
+                          if erase_margins is not None else float('nan')),
+            erase_satisfied_ratio=(
+                (erase_margins >= args.erase_margin).float().mean().item()
+                if erase_margins is not None else float('nan')),
             l2_loss=l2_loss,
             grad_norm=grad_norm,
         )

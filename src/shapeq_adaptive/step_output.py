@@ -23,6 +23,8 @@ class StepArtifacts:
     shape_weight: float
     adv_erase_loss: float
     erase_active_start: int
+    erase_margin: float
+    erase_satisfied_ratio: float
     l2_loss: Any
     grad_norm: float
 
@@ -152,6 +154,11 @@ class StepOutputMixin:
             if getattr(args, 'use_cam_erasing', False) and args.lambda_adv_erase > 0:
                 erasing_str = (f"AdvErase(active={step.erase_active_start}): "
                                f"{step.adv_erase_loss:.4f} | ")
+                if (getattr(args, 'erase_loss_mode', 'ce') == 'target_margin'
+                        and step.erase_active_start > 0):
+                    erasing_str += (
+                        f"EraseMargin(mean={step.erase_margin:.3f},"
+                        f"sat={step.erase_satisfied_ratio:.2f}) | ")
             print(f"[Stage{stage_idx} "
                   f"Iter {iteration:05d}] "
                   f"Loss: {total_loss.item():.4f} | "
@@ -208,6 +215,8 @@ class StepOutputMixin:
             'total': total_loss.item(),
             'adv_erase': step.adv_erase_loss,
             'erase_active_start': step.erase_active_start,
+            'erase_margin': step.erase_margin,
+            'erase_satisfied_ratio': step.erase_satisfied_ratio,
             'onehot': onehot_loss.item(),
             'bn': bn_loss.item(),
             'tv': tv_loss.item(),

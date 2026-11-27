@@ -52,13 +52,17 @@ Inspect the outputs
 -------------------
 
 For a run with erasing enabled and a positive loss weight,
-``loss_history_batch0000.txt`` includes two additional columns.
+``loss_history_batch0000.txt`` includes the following columns.
 
 * ``adv_erase`` is the unweighted sum of masked-view losses divided by the
   original batch size. The overall objective applies ``--lambda_adv_erase``
   to this value.
 * ``erase_active_start`` counts the samples that passed the eligibility
   checks. Both columns are zero for a skipped iteration.
+* In ``target_margin`` mode, ``erase_margin`` records the mean target logit
+  margin on erased views and ``erase_satisfied_ratio`` gives the fraction
+  that meets the required margin. These columns contain ``nan`` on a
+  skipped iteration.
 
 ``--save_cam_vis`` writes ``erased_iter*.png`` and ``mask_iter*.png`` when
 the step used for a saved preview ran erasing. The mask uses white for

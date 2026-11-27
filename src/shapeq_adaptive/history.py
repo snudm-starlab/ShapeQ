@@ -13,6 +13,10 @@ class AdaptiveHistoryMixin:
         record_erasing = (getattr(self.args, 'use_cam_erasing', False)
                           and self.args.lambda_adv_erase > 0)
         erase_columns = '\tadv_erase\terase_active_start' if record_erasing else ''
+        record_margin = (record_erasing
+                         and getattr(self.args, 'erase_loss_mode', 'ce') == 'target_margin')
+        if record_margin:
+            erase_columns += '\terase_margin\terase_satisfied_ratio'
         with open(loss_path, 'w') as f:
             f.write(
                 "stage\tresolution\titeration\ttotal\tonehot\tbn\ttv\tcam\t"
@@ -56,6 +60,9 @@ class AdaptiveHistoryMixin:
                 if record_erasing:
                     erase_values = (f"\t{m.get('adv_erase', 0.0):.6f}"
                                     f"\t{m.get('erase_active_start', 0)}")
+                if record_margin:
+                    erase_values += (f"\t{m.get('erase_margin', float('nan')):.6f}"
+                                     f"\t{m.get('erase_satisfied_ratio', float('nan')):.6f}")
                 f.write(
                     f"{m['stage']}\t{m['resolution']}\t{m['iteration']}\t"
                     f"{m['total']:.6f}\t{m['onehot']:.6f}\t"

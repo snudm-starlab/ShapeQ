@@ -26,7 +26,7 @@ class AdaptiveErasingMixin:
                 as_tuple=True,
             )[0]
             if active_indices.numel() == 0:
-                return None, 0
+                return None, 0, None
             labels = labels.index_select(0, active_indices)
 
         if active_indices is None:
@@ -77,9 +77,11 @@ class AdaptiveErasingMixin:
                 self._last_erase_mask = keep_mask.new_ones((batch_size, 1, height, width))
                 self._last_erase_mask.index_copy_(0, active_indices, keep_mask)
         # Keep each eligible sample's weight independent of the active count.
+        margins = None
         if getattr(args, 'erase_loss_mode', 'ce') == 'target_margin':
             margins = self._target_logit_margin(logits, labels)
             loss = F.relu(args.erase_margin - margins).sum()
+            margins = margins.detach()
         else:
             loss = F.cross_entropy(logits, labels, reduction='sum')
-        return loss / batch_size, labels.shape[0]
+        return loss / batch_size, labels.shape[0], margins
