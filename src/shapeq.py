@@ -1,4 +1,4 @@
-"""ShapeQ synthetic-data generator without the auxiliary masked-view loss.
+"""ShapeQ synthetic-data generator with optional CAM-guided erasing.
 
 CoarseToFineGenerator에 CAM 제약과 controlled local-shape objective를
 추가한다. 공통 생성 인자는 shapeq_generator_config에서 가져온다.
@@ -20,6 +20,7 @@ from shapeq_adaptive.common import AdaptiveCommonMixin
 from shapeq_adaptive.crop_consistency import CropConsistencyMixin
 from shapeq_adaptive.diagnostics import Stage3DiagnosticsMixin
 from shapeq_adaptive.edge import EdgeObjectiveMixin
+from shapeq_adaptive.erasing import AdaptiveErasingMixin
 from shapeq_adaptive.history import AdaptiveHistoryMixin
 from shapeq_adaptive.optimization import OptimizationLoopMixin
 from shapeq_adaptive.shape_views import ShapeViewMixin
@@ -35,6 +36,7 @@ class ShapeQGenerator(
         SoftCamMixin,
         Stage3DiagnosticsMixin,
         EdgeObjectiveMixin,
+        AdaptiveErasingMixin,
         CropConsistencyMixin,
         OptimizationLoopMixin,
         StepOutputMixin,
@@ -46,6 +48,7 @@ class ShapeQGenerator(
 
     def __init__(self, args):
         super().__init__(args)
+        self._erase_jitter_gen = None
         if getattr(args, 'cam_phase_auto_stop', False):
             if int(args.cam_area_min_stage) >= len(self.stages):
                 raise ValueError(

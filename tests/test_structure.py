@@ -26,12 +26,18 @@ class StructureTest(unittest.TestCase):
             with self.subTest(path=path.name):
                 parsed(path)
 
-    def test_removed_loss_does_not_reappear(self):
-        removed_tokens = ('adv_erase', 'cam_erasing', 'erase_loss')
-        for path in GENERATOR_SOURCES:
-            source = path.read_text(encoding='utf-8').lower()
-            with self.subTest(path=path.name):
-                self.assertFalse(any(token in source for token in removed_tokens))
+    def test_cam_erasing_requires_opt_in(self):
+        tree = parsed(ADAPTIVE / 'cli.py')
+        option = next(
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and any(isinstance(arg, ast.Constant)
+                    and arg.value == '--use_cam_erasing' for arg in node.args)
+        )
+        settings = {keyword.arg: ast.literal_eval(keyword.value)
+                    for keyword in option.keywords}
+        self.assertEqual(settings['action'], 'store_true')
+        self.assertFalse(settings.get('default', False))
 
     def test_private_method_calls_resolve(self):
         defined = set()

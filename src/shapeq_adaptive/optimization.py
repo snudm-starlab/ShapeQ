@@ -542,11 +542,16 @@ class OptimizationLoopMixin:
                 self._last_shape_active = int(labels.shape[0])
                 (shape_weight * shape_loss).backward()
 
-        # 현재 iteration의 clean CAM mask를 다음 iteration용 EMA에 반영한다.
-        self._finalize_soft_cam_union()
-
         total_loss = (main_loss.detach()
                       + shape_weight * shape_loss.detach())
+        if getattr(args, 'use_cam_erasing', False) and args.lambda_adv_erase > 0:
+            adv_erase_loss = self._compute_cam_erasing_loss(latent, labels)
+            weighted_erase_loss = args.lambda_adv_erase * adv_erase_loss
+            weighted_erase_loss.backward()
+            total_loss += weighted_erase_loss.detach()
+
+        # Carry the current clean CAM mask forward to the next iteration.
+        self._finalize_soft_cam_union()
 
         # Gradient clipping (NaN-safe)
         grad_norm = 0.0
@@ -558,9 +563,7 @@ class OptimizationLoopMixin:
             elif grad_norm > 1.0:
                 latent.grad.mul_(1.0 / grad_norm)
 
-        # Objective와 완전히 분리된 clean-image 진단이다. Main/shape
-        # gradient가 모두 계산된 후 실행해 학습용 CAM state를
-        # 덮어써도 현 iteration의 objective에 영향을 주지 않는다.
+        # Run clean-image diagnostics after all objectives have used the CAM hooks.
         peak_every = max(
             1, int(getattr(args, 'stage3_peak_metric_every', 10)))
         if (getattr(args, 'use_stage3_peak_metrics', False)

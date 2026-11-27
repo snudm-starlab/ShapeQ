@@ -19,6 +19,12 @@ def parse_args():
                     help='global batch 시작 index (inclusive; 분산 생성용)')
     ap.add_argument('--batch_end', type=int, default=None,
                     help='global batch 끝 index (exclusive; 분산 생성용)')
+    ap.add_argument('--use_cam_erasing', action='store_true',
+                    help='enable the masked-view cross-entropy objective')
+    ap.add_argument('--lambda_adv_erase', type=float, default=0.1,
+                    help='weight of the masked-view objective')
+    ap.add_argument('--cam_erase_ratio', type=float, default=0.3,
+                    help='fraction of the highest-CAM pixels to mask')
     ap.add_argument('--shape_min_stage', type=int, default=0,
                     help='shape-shuffle를 적용하기 시작할 최소 stage index')
     ap.add_argument('--shape_warmup_iters', type=int, default=0,
@@ -206,6 +212,10 @@ def parse_args():
         raise ValueError('--batch_start must be non-negative')
     if args.batch_end is not None and args.batch_end <= args.batch_start:
         raise ValueError('--batch_end must be greater than --batch_start')
+    if not math.isfinite(args.lambda_adv_erase) or args.lambda_adv_erase < 0:
+        raise ValueError('--lambda_adv_erase must be finite and non-negative')
+    if not 0 < args.cam_erase_ratio < 1:
+        raise ValueError('--cam_erase_ratio must be in (0, 1)')
     if min(args.shape_margin, args.shape_part_gap,
            args.shape_broken_gap) < 0:
         raise ValueError('shape margins and gaps must be non-negative')
