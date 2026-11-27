@@ -27,6 +27,19 @@ of ``0`` includes every sample on each eligible iteration. Erasing is off
 by default. See :doc:`reproducibility` for using a shared checkpoint to
 compare settings.
 
+Compare with an unmasked run
+----------------------------
+
+Run the same command with the erasing and erased-CAM options removed. Keep
+the teacher, seed, stage schedule, class, and batch size the same, and write
+the result to ``outputs/shapeq/cam_baseline``. The seeded erasing jitter uses
+its own random stream so it does not shift the main-view jitter sequence.
+
+Compare images with the same global index under both ``final/`` directories.
+In the loss histories, compare the shared columns such as ``onehot`` and
+``bn``. The erasing run's ``total`` also contains the weighted masked-view
+loss, so it measures a different objective from the baseline's ``total``.
+
 Inspect the outputs
 -------------------
 
