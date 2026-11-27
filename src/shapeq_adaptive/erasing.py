@@ -24,7 +24,7 @@ class AdaptiveErasingMixin:
                 as_tuple=True,
             )[0]
             if active_indices.numel() == 0:
-                return None
+                return None, 0
             latent = latent.index_select(0, active_indices)
             labels = labels.index_select(0, active_indices)
 
@@ -58,4 +58,5 @@ class AdaptiveErasingMixin:
         finally:
             self.bn_matcher.enabled = previous_bn_enabled
         # Keep each eligible sample's weight independent of the active count.
-        return F.cross_entropy(logits, labels, reduction='sum') / batch_size
+        loss = F.cross_entropy(logits, labels, reduction='sum') / batch_size
+        return loss, labels.shape[0]

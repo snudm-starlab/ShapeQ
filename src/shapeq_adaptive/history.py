@@ -5,11 +5,14 @@ import os
 
 class AdaptiveHistoryMixin:
     def _save_loss_history(self, loss_history, batch_idx=0):
-        """Optimization history를 TSV로 저장한다."""
+        """Write the optimization history as TSV."""
         loss_path = os.path.join(
             self.args.output_dir,
             f'loss_history_batch{batch_idx:04d}.txt',
         )
+        record_erasing = (getattr(self.args, 'use_cam_erasing', False)
+                          and self.args.lambda_adv_erase > 0)
+        erase_columns = '\tadv_erase\terase_active_start' if record_erasing else ''
         with open(loss_path, 'w') as f:
             f.write(
                 "stage\tresolution\titeration\ttotal\tonehot\tbn\ttv\tcam\t"
@@ -46,9 +49,13 @@ class AdaptiveHistoryMixin:
                 "stage3_second_peak_ratio\t"
                 "stage3_secondary_distance\t"
                 "stage3_multi_peak_ratio\t"
-                "stage3_gradcam_height\tstage3_gradcam_width\n"
+                f"stage3_gradcam_height\tstage3_gradcam_width{erase_columns}\n"
             )
             for m in loss_history:
+                erase_values = ''
+                if record_erasing:
+                    erase_values = (f"\t{m.get('adv_erase', 0.0):.6f}"
+                                    f"\t{m.get('erase_active_start', 0)}")
                 f.write(
                     f"{m['stage']}\t{m['resolution']}\t{m['iteration']}\t"
                     f"{m['total']:.6f}\t{m['onehot']:.6f}\t"
@@ -115,6 +122,6 @@ class AdaptiveHistoryMixin:
                     f"{m.get('stage3_secondary_distance', float('nan')):.6f}\t"
                     f"{m.get('stage3_multi_peak_ratio', float('nan')):.6f}\t"
                     f"{m.get('stage3_gradcam_height', 0)}\t"
-                    f"{m.get('stage3_gradcam_width', 0)}\n"
+                    f"{m.get('stage3_gradcam_width', 0)}{erase_values}\n"
                 )
         print(f"  -> Loss history 저장: {loss_path}")

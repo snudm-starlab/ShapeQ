@@ -21,6 +21,8 @@ class StepArtifacts:
     crop_consistency_weight: float
     shape_loss: Any
     shape_weight: float
+    adv_erase_loss: float
+    erase_active_start: int
     l2_loss: Any
     grad_norm: float
 
@@ -146,6 +148,10 @@ class StepOutputMixin:
                     )
                 else:
                     stage3_peak_str = "S3Peak: not-measured | "
+            erasing_str = ""
+            if getattr(args, 'use_cam_erasing', False) and args.lambda_adv_erase > 0:
+                erasing_str = (f"AdvErase(active={step.erase_active_start}): "
+                               f"{step.adv_erase_loss:.4f} | ")
             print(f"[Stage{stage_idx} "
                   f"Iter {iteration:05d}] "
                   f"Loss: {total_loss.item():.4f} | "
@@ -176,6 +182,7 @@ class StepOutputMixin:
                   f"{edge_str}"
                   f"{crop_consistency_str}"
                   f"{shape_str}"
+                  f"{erasing_str}"
                   f"L2: {l2_loss.item():.4f} | "
                   f"Grad: {grad_norm:.6f} | "
                   f"Acc: {100*d_acc:.1f}%")
@@ -199,6 +206,8 @@ class StepOutputMixin:
         grad_norm = step.grad_norm
         return {
             'total': total_loss.item(),
+            'adv_erase': step.adv_erase_loss,
+            'erase_active_start': step.erase_active_start,
             'onehot': onehot_loss.item(),
             'bn': bn_loss.item(),
             'tv': tv_loss.item(),
