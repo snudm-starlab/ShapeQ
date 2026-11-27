@@ -1,7 +1,7 @@
 CAM-guided erasing
 ==================
 
-Enable ``--use_cam_erasing`` to add a masked-view cross-entropy loss during
+Enable ``--use_cam_erasing`` to add a masked-view loss during
 synthesis. ShapeQ computes a class activation map for the target label,
 masks the highest-scoring pixels, and fills them with the per-channel image
 mean. The teacher evaluates the resulting view. The loss sends gradients
@@ -26,6 +26,14 @@ samples by target-class probability on the main teacher view. A threshold
 of ``0`` includes every sample on each eligible iteration. Erasing is off
 by default. See :doc:`reproducibility` for using a shared checkpoint to
 compare settings.
+
+Choose the masked-view objective
+--------------------------------
+
+``--erase_loss_mode ce`` uses cross-entropy on the target class and is the
+default. ``--erase_loss_mode target_margin`` applies a hinge loss that
+goes to zero once the target logit exceeds the strongest competing logit
+by at least ``--erase_margin``. The default required margin is ``1.0``.
 
 Compare with an unmasked run
 ----------------------------
