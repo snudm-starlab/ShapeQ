@@ -177,7 +177,14 @@ class Stage3DiagnosticsMixin:
             sample_valid = (spatial_valid if name.startswith('residual_peak_')
                             or name == 'residual_cam_outside_mass' else valid)
             per_sample[name] = per_sample[name].masked_fill(~sample_valid, float('nan'))
-        return {'metrics': metrics, 'per_sample': per_sample}
+        return {
+            'metrics': metrics,
+            'per_sample': per_sample,
+            'mask': mask,
+            'erased_image': erased,
+            'gradcam': erased_gradcam,
+            'spatial_valid': spatial_valid,
+        }
 
     @staticmethod
     def _stage3_residual_spatial_measurements(clean, erased, mask, valid):

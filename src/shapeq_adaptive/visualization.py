@@ -111,7 +111,7 @@ class AdaptiveVisualizationMixin:
         if getattr(self.args, 'use_stage3_peak_metrics', False):
             with torch.no_grad():
                 image = self._latent_to_image(latent)
-            gradcam, peak_metrics, rank_map, _ = (
+            gradcam, peak_metrics, rank_map, residual = (
                 self._clean_stage3_peak_diagnostic(image, labels))
             gradcam_up = F.interpolate(
                 gradcam.unsqueeze(1), size=image.shape[-2:],
@@ -157,4 +157,35 @@ class AdaptiveVisualizationMixin:
                 f"distance={peak_metrics['secondary_distance']:.3f}, "
                 f"multi={peak_metrics['multi_peak_ratio']:.2f}"
             )
+            if residual is not None:
+                self._save_stage3_residual_visualization(cam_dir, iteration, residual)
+
+    def _save_stage3_residual_visualization(self, cam_dir, iteration, residual):
+        mask = residual['mask'].cpu()
+        erased = self._normalize_for_save(residual['erased_image'])
+        gradcam = residual['gradcam']
+        gradcam_up = F.interpolate(
+            gradcam.unsqueeze(1), size=mask.shape[-2:], mode='bilinear',
+            align_corners=False,
+        ).squeeze(1)
+        overlay = (0.5 * erased + 0.5 * self._colorize_cam(gradcam_up).cpu()).clamp(0, 1)
+
+        peak_map = torch.zeros_like(gradcam).flatten(1)
+        peak_indices = gradcam.flatten(1).argmax(1, keepdim=True)
+        peak_map.scatter_(1, peak_indices, 1)
+        peak_map *= residual['spatial_valid'].unsqueeze(1)
+        marker = F.interpolate(
+            peak_map.view_as(gradcam).unsqueeze(1), size=mask.shape[-2:],
+            mode='nearest',
+        ).cpu()
+        green = torch.zeros_like(overlay)
+        green[:, 1:2] = marker
+        overlay = overlay * (1 - 0.7 * marker) + 0.7 * green
+
+        for name, preview in (
+                ('stage3_mainregion_mask', mask.expand(-1, 3, -1, -1)),
+                ('stage3_mainregion_erased', erased),
+                ('stage3_residual_camoverlay', overlay)):
+            save_image(preview, os.path.join(cam_dir, f'{name}_iter{iteration:05d}.png'),
+                       nrow=8, padding=2)
 
