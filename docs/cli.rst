@@ -51,6 +51,9 @@ See :doc:`quickstart` for a complete command.
    * - ``--save_erased_cam``
      - Save the erased view's CAM overlay and heatmap. See :doc:`cam_erasing`
        for the required options and example outputs.
+   * - ``--use_stage3_peak_metrics``, ``--use_stage3_residual_metrics``
+     - Measure Stage 3 Grad-CAM peaks and the target evidence left after
+       masking the main CAM region. See :doc:`residual_diagnostics`.
    * - ``--seed``, ``--output_dir``, ``--save_cam_vis``
      - Set the random seed, choose where to save outputs, and enable CAM
        visualization.

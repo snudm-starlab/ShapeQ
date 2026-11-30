@@ -18,4 +18,5 @@ the original training images.
    cascade_quickstart
    composition_diagnostics
    shape_diagnostics
+   residual_diagnostics
    frequency_analysis
