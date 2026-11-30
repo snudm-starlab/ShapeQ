@@ -42,6 +42,12 @@ See :doc:`quickstart` for a complete command.
    * - ``--erase_start_conf``
      - Require a minimum target-class probability on the main teacher view
        before erasing a sample. The default of ``0`` admits the whole batch.
+   * - ``--erase_k_max``, ``--erase_conf_abs``, ``--erase_conf_drop``
+     - Set the round cap and the absolute and relative confidence required
+       for another round. The default cap of ``1`` gives a single round.
+   * - ``--erase_round_decay``
+     - Multiply the previous round weight by this value for each later
+       round. ``1`` keeps all round weights equal.
    * - ``--save_erased_cam``
      - Save the erased view's CAM overlay and heatmap. See :doc:`cam_erasing`
        for the required options and example outputs.

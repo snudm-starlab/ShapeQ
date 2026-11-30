@@ -35,6 +35,28 @@ default. ``--erase_loss_mode target_margin`` applies a hinge loss that
 goes to zero once the target logit exceeds the strongest competing logit
 by at least ``--erase_margin``. The default required margin is ``1.0``.
 
+Apply multiple rounds
+---------------------
+
+``--erase_k_max`` caps the rounds applied on each eligible optimization
+step. Its default is ``1``. In subsequent rounds, ShapeQ recomputes CAM on
+the unjittered masked view and selects the highest-scoring pixels that are
+still visible. Each round targets the same fraction of the full image and
+leaves at least one pixel visible across all rounds.
+
+After round :math:`k`, a sample continues if its target probability
+:math:`p_k` is at least ``--erase_conf_abs`` and at least
+``--erase_conf_drop`` times :math:`p_{k-1}`. The initial :math:`p_0` is
+the target probability on the main teacher view. The round that triggers
+a stop still contributes its loss. The two thresholds default to ``0.1``
+and ``0.6`` respectively.
+
+Each round sums the loss for its active samples and divides by the original
+batch size. The first round has weight ``1`` and every later round multiplies
+that weight by ``--erase_round_decay``. With ``--use_soft_cam_edge``, later
+rounds add their CAMs to the foreground mask used by the next optimization
+step.
+
 Compare with an unmasked run
 ----------------------------
 
@@ -54,15 +76,20 @@ Inspect the outputs
 For a run with erasing enabled and a positive loss weight,
 ``loss_history_batch0000.txt`` includes the following columns.
 
-* ``adv_erase`` is the unweighted sum of masked-view losses divided by the
-  original batch size. The overall objective applies ``--lambda_adv_erase``
-  to this value.
+* ``adv_erase`` sums the masked-view losses across rounds after applying the
+  round decay and dividing by the original batch size. The overall objective
+  applies ``--lambda_adv_erase`` to this value.
 * ``erase_active_start`` counts the samples that passed the eligibility
   checks. Both columns are zero for a skipped iteration.
-* In ``target_margin`` mode, ``erase_margin`` records the mean target logit
-  margin on erased views and ``erase_satisfied_ratio`` gives the fraction
-  that meets the required margin. These columns contain ``nan`` on a
-  skipped iteration.
+* In ``target_margin`` mode, ``erase_margin`` averages the measured target
+  logit margins across samples and rounds. ``erase_satisfied_ratio`` gives
+  the fraction of those measurements that meet the required margin. Both
+  columns contain ``nan`` on a skipped iteration.
+* With ``--erase_k_max`` above ``1``, ``erase_rounds_mean``,
+  ``erase_rounds_min``, and ``erase_rounds_max`` summarize round counts for
+  the entire batch. ``erase_round_hist`` lists the sample counts starting at
+  zero rounds. For example, ``1,2,0,1`` describes one skipped sample, two
+  samples that ran one round, and one that ran three.
 
 ``--save_cam_vis`` writes ``erased_iter*.png`` and ``mask_iter*.png`` when
 the step used for a saved preview ran erasing. The mask uses white for
