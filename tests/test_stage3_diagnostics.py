@@ -1,5 +1,6 @@
 """Verify that Stage 3 diagnostics stay separate from optimization."""
 
+import math
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -57,6 +58,8 @@ class Stage3DiagnosticsTest(unittest.TestCase):
         self.assertEqual(residual['metrics']['stage3_main_mask_area'], 0.25)
         self.assertEqual(residual['metrics']['stage3_residual_valid_ratio'], 1.0)
         self.assertLess(residual['metrics']['stage3_margin_drop'], 0)
+        self.assertGreater(residual['metrics']['stage3_residual_margin_ratio'], 1)
+        self.assertEqual(residual['metrics']['stage3_target_retained_ratio'], 1)
         self.assertIsNone(self.image.grad)
         self.assertTrue(probe.bn_matcher.enabled)
 
@@ -82,6 +85,17 @@ class Stage3DiagnosticsTest(unittest.TestCase):
         self.assertEqual(mask.shape, (1, 1, 6, 6))
         self.assertAlmostEqual(mask[0, 0, 2, 2].item(), 4 / 9)
         self.assertAlmostEqual(mask[0, 0, 3, 3].item(), 1 / 9)
+
+    def test_margin_ratio_is_missing_when_clean_target_margin_is_negative(self):
+        probe = DiagnosticProbe(use_stage3_residual_metrics=True)
+
+        _, _, _, residual = probe._clean_stage3_peak_diagnostic(
+            self.image, torch.ones_like(self.labels),
+        )
+
+        self.assertLess(residual['metrics']['stage3_clean_margin'], 0)
+        self.assertTrue(math.isnan(residual['metrics']['stage3_residual_margin_ratio']))
+        self.assertEqual(residual['metrics']['stage3_target_retained_ratio'], 0)
 
     def test_clean_diagnostic_restores_bn_matcher_on_forward_failure(self):
         probe = DiagnosticProbe()

@@ -10,7 +10,14 @@ import torch.nn.functional as F
 STAGE3_RESIDUAL_METRICS = (
     'stage3_residual_valid_ratio',
     'stage3_main_mask_area',
+    'stage3_clean_target_logit',
+    'stage3_erased_target_logit',
+    'stage3_clean_margin',
+    'stage3_erased_margin',
     'stage3_margin_drop',
+    'stage3_residual_margin_ratio',
+    'stage3_residual_confidence_ratio',
+    'stage3_target_retained_ratio',
 )
 
 
@@ -100,13 +107,32 @@ class Stage3DiagnosticsMixin:
         fill = image.mean(dim=(2, 3), keepdim=True)
         erased = image * (1 - mask) + fill * mask
         erased_output = self.teacher_model(erased)
+        label_indices = labels.unsqueeze(1)
+        clean_target = clean_output.gather(1, label_indices).squeeze(1)
+        erased_target = erased_output.gather(1, label_indices).squeeze(1)
+        clean_conf = clean_output.softmax(1).gather(1, label_indices).squeeze(1)
+        erased_conf = erased_output.softmax(1).gather(1, label_indices).squeeze(1)
         clean_margin = self._target_logit_margin(clean_output, labels)
         erased_margin = self._target_logit_margin(erased_output, labels)
-        return {'metrics': {
-            'stage3_residual_valid_ratio': valid.float().mean().item(),
-            'stage3_main_mask_area': self._masked_tensor_mean(mask.mean((1, 2, 3)), valid),
-            'stage3_margin_drop': self._masked_tensor_mean(clean_margin - erased_margin, valid),
-        }}
+        margin_ratio = (erased_margin.clamp_min(0) / clean_margin.clamp_min(1e-6))
+        margin_ratio = margin_ratio.masked_fill(clean_margin <= 1e-6, float('nan'))
+        measurements = {
+            'stage3_main_mask_area': mask.mean((1, 2, 3)),
+            'stage3_clean_target_logit': clean_target,
+            'stage3_erased_target_logit': erased_target,
+            'stage3_clean_margin': clean_margin,
+            'stage3_erased_margin': erased_margin,
+            'stage3_margin_drop': clean_margin - erased_margin,
+            'stage3_residual_margin_ratio': margin_ratio,
+            'stage3_residual_confidence_ratio': erased_conf / clean_conf.clamp_min(1e-8),
+            'stage3_target_retained_ratio': (erased_output.argmax(1) == labels).float(),
+        }
+        metrics = {
+            name: self._masked_tensor_mean(values, valid & values.isfinite())
+            for name, values in measurements.items()
+        }
+        metrics['stage3_residual_valid_ratio'] = valid.float().mean().item()
+        return {'metrics': metrics}
 
     @staticmethod
     def _spatial_peak_metrics(gradcam_norm, count_threshold, min_distance):
