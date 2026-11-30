@@ -153,6 +153,13 @@ class StepOutputMixin:
                     )
                 else:
                     stage3_peak_str = "S3Peak: not-measured | "
+            residual = getattr(self, '_last_stage3_residual_metrics', None)
+            if residual is not None:
+                stage3_peak_str += (
+                    f"S3Residual(valid={residual['stage3_residual_valid_ratio']:.2f},"
+                    f"area={residual['stage3_main_mask_area']:.3f},"
+                    f"drop={residual['stage3_margin_drop']:.3f},"
+                    f"outside={residual['stage3_residual_cam_outside_mass']:.2f}) | ")
             erasing_str = ""
             if getattr(args, 'use_cam_erasing', False) and args.lambda_adv_erase > 0:
                 erasing_str = (f"AdvErase(active={step.erase_active_start}): "

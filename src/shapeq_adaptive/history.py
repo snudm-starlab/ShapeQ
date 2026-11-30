@@ -162,3 +162,4 @@ class AdaptiveHistoryMixin:
                 writer.writerow(('stage', 'resolution', 'iteration', 'sample', 'label',
                                  *STAGE3_RESIDUAL_SAMPLE_FIELDS))
                 writer.writerows(residual_records)
+            print(f'  -> Stage 3 residual history saved to {path}')

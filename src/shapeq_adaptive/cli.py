@@ -506,6 +506,11 @@ def run(generator_cls):
           f"every={args.stage3_peak_metric_every}  "
           f"count_threshold={args.stage3_peak_threshold}  "
           f"min_distance={args.stage3_peak_min_distance}")
+    if args.use_stage3_residual_metrics:
+        print(f"  stage3_residual_metrics=True  "
+              f"cam_threshold={args.stage3_residual_cam_threshold}  "
+              f"dilation={args.stage3_residual_dilation}  "
+              f"feather={args.stage3_residual_mask_feather}")
     print(f"  cam_anchor_grid={args.use_cam_anchor_grid}  "
           f"anchors=nearest [1/3, 1/2, 2/3]^2  "
           f"selection=clean@stage{args.cam_area_min_stage}/"
