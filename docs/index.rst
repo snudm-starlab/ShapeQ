@@ -15,6 +15,7 @@ the original training images.
    cli
    reproducibility
    cam_erasing
+   cascade_quickstart
    composition_diagnostics
    shape_diagnostics
    frequency_analysis
