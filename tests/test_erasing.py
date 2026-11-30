@@ -14,13 +14,15 @@ from src.shapeq_adaptive.erasing import AdaptiveErasingMixin
 class ErasingProbe(AdaptiveErasingMixin):
     def __init__(self, **overrides):
         settings = dict(cam_erase_ratio=0.25, erase_start_conf=0.0,
-                        jitter_padding=0, save_cam_vis=True, lambda_adv_erase=1.0)
+                        jitter_padding=0, save_cam_vis=True, lambda_adv_erase=1.0,
+                        erase_conf_abs=0.1, erase_conf_drop=0.6)
         self.args = SimpleNamespace(**(settings | overrides))
         self.bn_matcher = SimpleNamespace(enabled=True)
         self._erase_jitter_gen = None
         self._last_erased_image = None
         self._last_erase_mask = None
         self.teacher_inputs = []
+        self.round_probabilities = None
 
     def _latent_to_image(self, latent):
         return latent
@@ -36,6 +38,10 @@ class ErasingProbe(AdaptiveErasingMixin):
             raise AssertionError('Auxiliary forwards must leave BN statistics alone')
         self.teacher_inputs.append(image.detach())
         value = image.mean(dim=(1, 2, 3))
+        if self.round_probabilities is not None and torch.is_grad_enabled():
+            probabilities = torch.tensor(next(self.round_probabilities))
+            return torch.stack((probabilities.logit() + value * 0.001,
+                                torch.zeros_like(value)), dim=1)
         return torch.stack((value, -value), dim=1)
 
 
@@ -73,9 +79,22 @@ class ErasingTest(unittest.TestCase):
         latent.requires_grad_()
         labels = torch.zeros(1, dtype=torch.long)
 
-        probe._run_cam_erasing(latent, labels, None)
+        probe._run_cam_erasing(latent, labels, torch.zeros(1, 2))
 
         self.assertEqual(len(probe.teacher_inputs), 6)
         self.assertTrue(torch.equal(probe.teacher_inputs[1], probe.teacher_inputs[2]))
         self.assertTrue(torch.equal(probe.teacher_inputs[3], probe.teacher_inputs[4]))
         self.assertEqual((~probe._last_erase_mask).sum().item(), 12)
+
+    def test_absolute_and_relative_stops_keep_each_samples_last_mask(self):
+        probe = ErasingProbe(erase_k_max=3)
+        probe.round_probabilities = iter(([0.50, 0.08, 0.40], [0.36], [0.33]))
+        latent = torch.full((3, 3, 4, 4), 0.25, requires_grad=True)
+        labels = torch.zeros(3, dtype=torch.long)
+        clean = torch.tensor([0.90, 0.10, 0.50]).logit()
+        logits = torch.stack((clean, torch.zeros_like(clean)), dim=1)
+
+        probe._run_cam_erasing(latent, labels, logits)
+
+        self.assertEqual([len(image) for image in probe.teacher_inputs], [3, 3, 1, 1, 1, 1])
+        self.assertEqual((~probe._last_erase_mask.flatten(1)).sum(1).tolist(), [4, 4, 12])

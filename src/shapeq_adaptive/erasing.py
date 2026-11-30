@@ -17,16 +17,20 @@ class AdaptiveErasingMixin:
         args = self.args
         batch_size = labels.shape[0]
         save_cam_vis = getattr(args, 'save_cam_vis', False)
+        max_rounds = getattr(args, 'erase_k_max', 1)
         active_indices = torch.arange(batch_size, device=labels.device)
-        if args.erase_start_conf > 0:
-            confidence = clean_logits.detach().softmax(dim=1).gather(
+        previous_conf = None
+        if args.erase_start_conf > 0 or max_rounds > 1:
+            previous_conf = clean_logits.detach().softmax(dim=1).gather(
                 1, labels.unsqueeze(1),
             ).squeeze(1)
-            active_indices = (confidence >= args.erase_start_conf).nonzero(
+        if args.erase_start_conf > 0:
+            active_indices = (previous_conf >= args.erase_start_conf).nonzero(
                 as_tuple=True,
             )[0]
             if active_indices.numel() == 0:
                 return None, 0, None
+            previous_conf = previous_conf.index_select(0, active_indices)
         active_start = active_indices.numel()
         mask = None
         erased_pixels = 0
@@ -35,7 +39,7 @@ class AdaptiveErasingMixin:
         previous_bn_enabled = self.bn_matcher.enabled
         self.bn_matcher.enabled = False
         try:
-            for _ in range(getattr(args, 'erase_k_max', 1)):
+            for round_idx in range(max_rounds):
                 full_batch = active_indices.numel() == batch_size
                 round_latent = (latent if full_batch
                                 else latent.index_select(0, active_indices))
@@ -77,8 +81,20 @@ class AdaptiveErasingMixin:
                             (batch_size, 1, height, width))
                     self._last_erased_image.index_copy_(0, active_indices, erased.detach())
                     self._last_erase_mask.index_copy_(0, active_indices, ~mask)
-                if erased_pixels >= pixels - 1:
+                if erased_pixels >= pixels - 1 or round_idx + 1 == max_rounds:
                     break
+
+                confidence = logits.detach().softmax(dim=1).gather(
+                    1, round_labels.unsqueeze(1),
+                ).squeeze(1)
+                keep = ((confidence >= args.erase_conf_abs)
+                        & (confidence >= args.erase_conf_drop * previous_conf))
+                surviving = keep.nonzero(as_tuple=True)[0]
+                if surviving.numel() == 0:
+                    break
+                active_indices = active_indices.index_select(0, surviving)
+                previous_conf = confidence.index_select(0, surviving)
+                mask = mask.index_select(0, surviving)
         finally:
             self.bn_matcher.enabled = previous_bn_enabled
 

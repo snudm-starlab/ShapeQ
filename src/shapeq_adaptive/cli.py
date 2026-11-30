@@ -27,6 +27,10 @@ def parse_args():
                     help='fraction of the highest-CAM pixels to mask')
     ap.add_argument('--erase_k_max', type=int, default=1,
                     help='maximum erasing rounds on each eligible step')
+    ap.add_argument('--erase_conf_abs', type=float, default=0.1,
+                    help='minimum erased-view target confidence to continue')
+    ap.add_argument('--erase_conf_drop', type=float, default=0.6,
+                    help='minimum retained fraction of the previous target confidence')
     ap.add_argument('--erase_loss_mode', choices=('ce', 'target_margin'),
                     default='ce', help='objective for the masked teacher view')
     ap.add_argument('--erase_margin', type=float, default=1.0,
@@ -232,6 +236,10 @@ def parse_args():
         raise ValueError('--cam_erase_ratio must be in (0, 1)')
     if args.erase_k_max < 1:
         raise ValueError('--erase_k_max must be positive')
+    if not 0 <= args.erase_conf_abs <= 1:
+        raise ValueError('--erase_conf_abs must be in [0, 1]')
+    if not 0 <= args.erase_conf_drop <= 1:
+        raise ValueError('--erase_conf_drop must be in [0, 1]')
     if not math.isfinite(args.erase_margin) or args.erase_margin < 0:
         raise ValueError('--erase_margin must be finite and non-negative')
     if not 0 <= args.erase_min_stage < len(args.resolutions):
