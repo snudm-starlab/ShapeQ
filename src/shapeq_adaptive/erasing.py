@@ -12,12 +12,12 @@ class AdaptiveErasingMixin:
             self._erase_jitter_gen = torch.Generator(device=self.device)
             self._erase_jitter_gen.manual_seed(seed + 10007)
 
-    def _compute_cam_erasing_loss(self, latent, labels, clean_logits):
-        """Train the latent to preserve the target after masking high-CAM pixels."""
+    def _run_cam_erasing(self, latent, labels, clean_logits):
+        """Backpropagate each erased view, reusing only detached masks between rounds."""
         args = self.args
         batch_size = labels.shape[0]
         save_cam_vis = getattr(args, 'save_cam_vis', False)
-        active_indices = None
+        active_indices = torch.arange(batch_size, device=labels.device)
         if args.erase_start_conf > 0:
             confidence = clean_logits.detach().softmax(dim=1).gather(
                 1, labels.unsqueeze(1),
@@ -27,61 +27,82 @@ class AdaptiveErasingMixin:
             )[0]
             if active_indices.numel() == 0:
                 return None, 0, None
-            labels = labels.index_select(0, active_indices)
-
-        if active_indices is None:
-            image = self._latent_to_image(latent)
-        elif save_cam_vis:
-            full_image = self._latent_to_image(latent)
-            image = full_image.index_select(0, active_indices)
-        else:
-            image = self._latent_to_image(latent.index_select(0, active_indices))
-        height, width = image.shape[-2:]
+        active_start = active_indices.numel()
+        mask = None
+        erased_pixels = 0
+        total_loss = None
+        round_margins = []
         previous_bn_enabled = self.bn_matcher.enabled
         self.bn_matcher.enabled = False
         try:
-            with torch.no_grad():
-                # Use an unjittered probe so the CAM aligns with the mask coordinates.
-                self.teacher_model(image.detach())
-                cam = self._get_cam_heatmap(labels)
-                scores = F.interpolate(
-                    cam.unsqueeze(1), size=(height, width),
-                    mode='bilinear', align_corners=False,
-                ).flatten(1)
+            for _ in range(getattr(args, 'erase_k_max', 1)):
+                full_batch = active_indices.numel() == batch_size
+                round_latent = (latent if full_batch
+                                else latent.index_select(0, active_indices))
+                round_labels = (labels if full_batch
+                                else labels.index_select(0, active_indices))
+                image = self._latent_to_image(round_latent)
+                height, width = image.shape[-2:]
                 pixels = height * width
-                count = min(max(int(pixels * args.cam_erase_ratio), 1), pixels - 1)
-                indices = scores.topk(count, dim=1).indices
-                mask = torch.zeros_like(scores, dtype=torch.bool)
-                mask.scatter_(1, indices, True)
-                mask = mask.view(-1, 1, height, width)
-                fill = image.detach().mean(dim=(2, 3), keepdim=True)
+                count = min(max(int(pixels * args.cam_erase_ratio), 1),
+                            pixels - erased_pixels - 1)
+                mask, erased = self._erase_cam_view(image, round_labels, mask, count)
+                erased_pixels += count
 
-            erased = torch.where(mask, fill, image)
-            erased_aug = self._random_jitter(
-                erased, padding=args.jitter_padding,
-                generator=self._erase_jitter_gen,
-            )
-            logits = self.teacher_model(erased_aug)
+                erased_aug = self._random_jitter(
+                    erased, padding=args.jitter_padding,
+                    generator=self._erase_jitter_gen,
+                )
+                logits = self.teacher_model(erased_aug)
+                if getattr(args, 'erase_loss_mode', 'ce') == 'target_margin':
+                    margins = self._target_logit_margin(logits, round_labels)
+                    loss = F.relu(args.erase_margin - margins).sum()
+                    round_margins.append(margins.detach())
+                else:
+                    loss = F.cross_entropy(logits, round_labels, reduction='sum')
+                # Keep each sample's weight independent of the active count.
+                round_loss = loss / batch_size
+                (args.lambda_adv_erase * round_loss).backward()
+                measured_loss = round_loss.detach()
+                total_loss = (measured_loss if total_loss is None
+                              else total_loss + measured_loss)
+
+                if save_cam_vis:
+                    if self._last_erased_image is None:
+                        with torch.no_grad():
+                            self._last_erased_image = (
+                                image.detach().clone() if full_batch
+                                else self._latent_to_image(latent.detach()))
+                        self._last_erase_mask = mask.new_ones(
+                            (batch_size, 1, height, width))
+                    self._last_erased_image.index_copy_(0, active_indices, erased.detach())
+                    self._last_erase_mask.index_copy_(0, active_indices, ~mask)
+                if erased_pixels >= pixels - 1:
+                    break
         finally:
             self.bn_matcher.enabled = previous_bn_enabled
 
-        if save_cam_vis:
-            keep_mask = ~mask
-            if active_indices is None:
-                self._last_erased_image = erased.detach()
-                self._last_erase_mask = keep_mask
+        margins = torch.cat(round_margins) if round_margins else None
+        return total_loss, active_start, margins
+
+    def _erase_cam_view(self, image, labels, previous_mask, count):
+        height, width = image.shape[-2:]
+        with torch.no_grad():
+            fill = image.detach().mean(dim=(2, 3), keepdim=True)
+            # Recompute CAM on the unjittered view from the preceding round.
+            probe = image.detach() if previous_mask is None else torch.where(
+                previous_mask, fill, image.detach())
+            self.teacher_model(probe)
+            cam = self._get_cam_heatmap(labels)
+            scores = F.interpolate(
+                cam.unsqueeze(1), size=(height, width),
+                mode='bilinear', align_corners=False,
+            ).flatten(1)
+            if previous_mask is None:
+                mask = torch.zeros_like(scores, dtype=torch.bool)
             else:
-                # Preserve the original batch order for side-by-side previews.
-                self._last_erased_image = full_image.detach().clone()
-                self._last_erased_image.index_copy_(0, active_indices, erased.detach())
-                self._last_erase_mask = keep_mask.new_ones((batch_size, 1, height, width))
-                self._last_erase_mask.index_copy_(0, active_indices, keep_mask)
-        # Keep each eligible sample's weight independent of the active count.
-        margins = None
-        if getattr(args, 'erase_loss_mode', 'ce') == 'target_margin':
-            margins = self._target_logit_margin(logits, labels)
-            loss = F.relu(args.erase_margin - margins).sum()
-            margins = margins.detach()
-        else:
-            loss = F.cross_entropy(logits, labels, reduction='sum')
-        return loss / batch_size, labels.shape[0], margins
+                mask = previous_mask.flatten(1).clone()
+                scores = scores.masked_fill(mask, float('-inf'))
+            mask.scatter_(1, scores.topk(count, dim=1).indices, True)
+            mask = mask.view(-1, 1, height, width)
+        return mask, torch.where(mask, fill, image)
