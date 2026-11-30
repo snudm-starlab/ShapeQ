@@ -53,11 +53,12 @@ class ErasingTest(unittest.TestCase):
         latent = torch.full((2, 3, 4, 4), 0.25, requires_grad=True)
         labels = torch.zeros(2, dtype=torch.long)
 
-        loss, count, margins = probe._run_cam_erasing(latent, labels, None)
+        loss, count, margins, rounds = probe._run_cam_erasing(latent, labels, None)
 
         self.assertEqual(count, 2)
         self.assertFalse(loss.requires_grad)
         self.assertIsNone(margins)
+        self.assertIsNone(rounds)
         self.assertTrue(probe.bn_matcher.enabled)
         self.assertEqual(len(probe.teacher_inputs), 2)
         self.assertEqual((~probe._last_erase_mask.flatten(1)).sum(1).tolist(), [4, 4])
@@ -71,7 +72,7 @@ class ErasingTest(unittest.TestCase):
 
         result = probe._run_cam_erasing(latent, labels, logits)
 
-        self.assertEqual(result, (None, 0, None))
+        self.assertEqual(result, (None, 0, None, None))
         self.assertEqual(probe.teacher_inputs, [])
         self.assertIsNone(latent.grad)
 
@@ -96,9 +97,10 @@ class ErasingTest(unittest.TestCase):
         clean = torch.tensor([0.90, 0.10, 0.50]).logit()
         logits = torch.stack((clean, torch.zeros_like(clean)), dim=1)
 
-        probe._run_cam_erasing(latent, labels, logits)
+        _, _, _, rounds = probe._run_cam_erasing(latent, labels, logits)
 
         self.assertEqual([len(image) for image in probe.teacher_inputs], [3, 3, 1, 1, 1, 1])
+        self.assertEqual(rounds.tolist(), [1, 1, 3])
         self.assertEqual((~probe._last_erase_mask.flatten(1)).sum(1).tolist(), [4, 4, 12])
 
     def test_round_decay_weights_both_loss_and_gradient(self):
@@ -106,7 +108,7 @@ class ErasingTest(unittest.TestCase):
         for rounds, decay in ((1, 1.0), (2, 1.0), (2, 0.5)):
             probe = ErasingProbe(erase_k_max=rounds, erase_round_decay=decay)
             latent = torch.full((1, 3, 4, 4), 0.25, requires_grad=True)
-            loss, _, _ = probe._run_cam_erasing(
+            loss, _, _, _ = probe._run_cam_erasing(
                 latent, torch.zeros(1, dtype=torch.long), torch.zeros(1, 2),
             )
             results.append((loss, latent.grad))

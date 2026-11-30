@@ -17,6 +17,9 @@ class AdaptiveHistoryMixin:
                          and getattr(self.args, 'erase_loss_mode', 'ce') == 'target_margin')
         if record_margin:
             erase_columns += '\terase_margin\terase_satisfied_ratio'
+        record_rounds = record_erasing and getattr(self.args, 'erase_k_max', 1) > 1
+        if record_rounds:
+            erase_columns += '\terase_rounds_mean\terase_rounds_min\terase_rounds_max\terase_round_hist'
         with open(loss_path, 'w') as f:
             f.write(
                 "stage\tresolution\titeration\ttotal\tonehot\tbn\ttv\tcam\t"
@@ -63,6 +66,11 @@ class AdaptiveHistoryMixin:
                 if record_margin:
                     erase_values += (f"\t{m.get('erase_margin', float('nan')):.6f}"
                                      f"\t{m.get('erase_satisfied_ratio', float('nan')):.6f}")
+                if record_rounds:
+                    erase_values += (f"\t{m.get('erase_rounds_mean', 0.0):.6f}"
+                                     f"\t{m.get('erase_rounds_min', 0)}"
+                                     f"\t{m.get('erase_rounds_max', 0)}"
+                                     f"\t{m.get('erase_round_hist', '')}")
                 f.write(
                     f"{m['stage']}\t{m['resolution']}\t{m['iteration']}\t"
                     f"{m['total']:.6f}\t{m['onehot']:.6f}\t"

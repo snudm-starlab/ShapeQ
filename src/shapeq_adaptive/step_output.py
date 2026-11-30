@@ -23,6 +23,7 @@ class StepArtifacts:
     shape_weight: float
     adv_erase_loss: float
     erase_active_start: int
+    erase_round_hist: tuple[int, ...]
     erase_margin: float
     erase_satisfied_ratio: float
     l2_loss: Any
@@ -154,6 +155,10 @@ class StepOutputMixin:
             if getattr(args, 'use_cam_erasing', False) and args.lambda_adv_erase > 0:
                 erasing_str = (f"AdvErase(active={step.erase_active_start}): "
                                f"{step.adv_erase_loss:.4f} | ")
+                if step.erase_round_hist:
+                    histogram = ','.join(f'{rounds}:{count}'
+                                         for rounds, count in enumerate(step.erase_round_hist))
+                    erasing_str += f"EraseRounds({histogram}) | "
                 if (getattr(args, 'erase_loss_mode', 'ce') == 'target_margin'
                         and step.erase_active_start > 0):
                     erasing_str += (
@@ -211,10 +216,17 @@ class StepOutputMixin:
         shape_weight = step.shape_weight
         l2_loss = step.l2_loss
         grad_norm = step.grad_norm
+        histogram = step.erase_round_hist
+        observed_rounds = [rounds for rounds, count in enumerate(histogram) if count]
         return {
             'total': total_loss.item(),
             'adv_erase': step.adv_erase_loss,
             'erase_active_start': step.erase_active_start,
+            'erase_round_hist': ','.join(map(str, histogram)),
+            'erase_rounds_mean': (sum(rounds * count for rounds, count in enumerate(histogram))
+                                 / sum(histogram) if observed_rounds else 0.0),
+            'erase_rounds_min': observed_rounds[0] if observed_rounds else 0,
+            'erase_rounds_max': observed_rounds[-1] if observed_rounds else 0,
             'erase_margin': step.erase_margin,
             'erase_satisfied_ratio': step.erase_satisfied_ratio,
             'onehot': onehot_loss.item(),

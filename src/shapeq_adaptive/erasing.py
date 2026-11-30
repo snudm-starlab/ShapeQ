@@ -19,6 +19,7 @@ class AdaptiveErasingMixin:
         save_cam_vis = getattr(args, 'save_cam_vis', False)
         max_rounds = getattr(args, 'erase_k_max', 1)
         round_decay = getattr(args, 'erase_round_decay', 1.0)
+        round_counts = (torch.zeros_like(labels) if max_rounds > 1 else None)
         active_indices = torch.arange(batch_size, device=labels.device)
         previous_conf = None
         if args.erase_start_conf > 0 or max_rounds > 1:
@@ -30,7 +31,7 @@ class AdaptiveErasingMixin:
                 as_tuple=True,
             )[0]
             if active_indices.numel() == 0:
-                return None, 0, None
+                return None, 0, None, round_counts
             previous_conf = previous_conf.index_select(0, active_indices)
         active_start = active_indices.numel()
         mask = None
@@ -55,6 +56,8 @@ class AdaptiveErasingMixin:
                     image, round_labels, mask, count, active_indices,
                 )
                 erased_pixels += count
+                if round_counts is not None:
+                    round_counts[active_indices] += 1
 
                 erased_aug = self._random_jitter(
                     erased, padding=args.jitter_padding,
@@ -102,7 +105,7 @@ class AdaptiveErasingMixin:
             self.bn_matcher.enabled = previous_bn_enabled
 
         margins = torch.cat(round_margins) if round_margins else None
-        return total_loss, active_start, margins
+        return total_loss, active_start, margins, round_counts
 
     def _erase_cam_view(self, image, labels, previous_mask, count, active_indices):
         height, width = image.shape[-2:]
