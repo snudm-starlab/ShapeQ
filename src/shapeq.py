@@ -111,6 +111,7 @@ class ShapeQGenerator(
         self._reset_soft_cam_state()
         self._reset_cam_phase_state()
         self._reset_stage3_peak_state()
+        self._stage3_residual_records = []
         history = super().optimize(batch_idx=batch_idx)
         if getattr(self.args, 'cam_phase_auto_stop', False):
             if self._cam_refinement_active:

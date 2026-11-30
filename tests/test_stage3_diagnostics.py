@@ -110,6 +110,17 @@ class Stage3DiagnosticsTest(unittest.TestCase):
         self.assertAlmostEqual(metrics['stage3_residual_cam_outside_mass'][0].item(), 2 / 3)
         self.assertEqual(metrics['stage3_residual_peak_outside_ratio'][0].item(), 1)
 
+    def test_sample_records_keep_metadata_and_missing_values(self):
+        probe = DiagnosticProbe(use_stage3_residual_metrics=True)
+        probe._stage3_residual_records = []
+
+        with patch.object(probe, '_get_cam_heatmap', return_value=torch.zeros(1, 2, 2)):
+            probe._record_clean_stage3_peak_diagnostic(self.image, self.labels, 2, 4, 5)
+
+        record, = probe._stage3_residual_records
+        self.assertEqual(record[:7], (2, 4, 5, 0, 0, 0, 0))
+        self.assertTrue(all(math.isnan(value) for value in record[7:]))
+
     def test_clean_diagnostic_restores_bn_matcher_on_forward_failure(self):
         probe = DiagnosticProbe()
 

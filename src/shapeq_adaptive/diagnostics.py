@@ -23,6 +23,13 @@ STAGE3_RESIDUAL_METRICS = (
     'stage3_residual_peak_outside_ratio',
     'stage3_residual_cam_outside_mass',
 )
+STAGE3_RESIDUAL_SAMPLE_FIELDS = (
+    'valid', 'spatial_valid', 'main_mask_area', 'clean_target_logit',
+    'erased_target_logit', 'clean_target_probability', 'erased_target_probability',
+    'clean_margin', 'erased_margin', 'margin_drop', 'residual_margin_ratio',
+    'confidence_ratio', 'target_retained', 'residual_peak_shift',
+    'residual_peak_outside', 'residual_cam_outside_mass',
+)
 
 
 class Stage3DiagnosticsMixin:
@@ -147,7 +154,30 @@ class Stage3DiagnosticsMixin:
         metrics.update({name: self._masked_tensor_mean(values, spatial_valid)
                         for name, values in spatial.items()})
         metrics['stage3_residual_spatial_valid_ratio'] = spatial_valid.float().mean().item()
-        return {'metrics': metrics}
+        # Keep undefined per-sample values distinct from measured zeros.
+        per_sample = {
+            'valid': valid.long(),
+            'spatial_valid': spatial_valid.long(),
+            'main_mask_area': measurements['stage3_main_mask_area'],
+            'clean_target_logit': clean_target,
+            'erased_target_logit': erased_target,
+            'clean_target_probability': clean_conf,
+            'erased_target_probability': erased_conf,
+            'clean_margin': clean_margin,
+            'erased_margin': erased_margin,
+            'margin_drop': measurements['stage3_margin_drop'],
+            'residual_margin_ratio': margin_ratio,
+            'confidence_ratio': measurements['stage3_residual_confidence_ratio'],
+            'target_retained': measurements['stage3_target_retained_ratio'],
+            'residual_peak_shift': spatial['stage3_residual_peak_shift'],
+            'residual_peak_outside': spatial['stage3_residual_peak_outside_ratio'],
+            'residual_cam_outside_mass': spatial['stage3_residual_cam_outside_mass'],
+        }
+        for name in STAGE3_RESIDUAL_SAMPLE_FIELDS[2:]:
+            sample_valid = (spatial_valid if name.startswith('residual_peak_')
+                            or name == 'residual_cam_outside_mass' else valid)
+            per_sample[name] = per_sample[name].masked_fill(~sample_valid, float('nan'))
+        return {'metrics': metrics, 'per_sample': per_sample}
 
     @staticmethod
     def _stage3_residual_spatial_measurements(clean, erased, mask, valid):
@@ -316,3 +346,9 @@ class Stage3DiagnosticsMixin:
         self._last_stage3_gradcam_height = int(gradcam.shape[-2])
         self._last_stage3_gradcam_width = int(gradcam.shape[-1])
         self._last_stage3_residual_metrics = None if residual is None else residual['metrics']
+        if residual is not None:
+            columns = [residual['per_sample'][name].tolist()
+                       for name in STAGE3_RESIDUAL_SAMPLE_FIELDS]
+            for sample, row in enumerate(zip(labels.tolist(), *columns)):
+                self._stage3_residual_records.append(
+                    (stage_idx, resolution, iteration, sample, *row))

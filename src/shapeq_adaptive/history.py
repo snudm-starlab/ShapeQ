@@ -1,8 +1,9 @@
 """TSV history writers for adaptive generation diagnostics."""
 
+import csv
 import os
 
-from .diagnostics import STAGE3_RESIDUAL_METRICS
+from .diagnostics import STAGE3_RESIDUAL_METRICS, STAGE3_RESIDUAL_SAMPLE_FIELDS
 
 
 class AdaptiveHistoryMixin:
@@ -151,3 +152,13 @@ class AdaptiveHistoryMixin:
                     f"{m.get('stage3_gradcam_width', 0)}{erase_values}{residual_values}\n"
                 )
         print(f"  -> Loss history 저장: {loss_path}")
+        residual_records = getattr(self, '_stage3_residual_records', ())
+        if residual_records:
+            path = os.path.join(
+                self.args.output_dir, f'stage3_residual_history_batch{batch_idx:04d}.tsv',
+            )
+            with open(path, 'w', newline='', encoding='utf-8') as file:
+                writer = csv.writer(file, delimiter='\t', lineterminator='\n')
+                writer.writerow(('stage', 'resolution', 'iteration', 'sample', 'label',
+                                 *STAGE3_RESIDUAL_SAMPLE_FIELDS))
+                writer.writerows(residual_records)
