@@ -206,6 +206,8 @@ def parse_args():
                     help='measure target evidence after masking the main CAM region')
     ap.add_argument('--stage3_residual_cam_threshold', type=float, default=0.5,
                     help='relative CAM threshold for the component around its maximum')
+    ap.add_argument('--stage3_residual_dilation', type=int, default=0,
+                    help='expand the selected region by this many image pixels')
     ap.add_argument('--use_cam_anchor_grid', action='store_true',
                     help='clean CAM 무게중심을 nearest 3x3 safe anchor에 한 번 고정하고, '
                          'CAM-area ramp로 anchor compactness를 적용')
@@ -390,6 +392,8 @@ def parse_args():
         raise ValueError('--use_stage3_residual_metrics requires --use_stage3_peak_metrics')
     if not 0 < args.stage3_residual_cam_threshold <= 1:
         raise ValueError('--stage3_residual_cam_threshold must be in (0, 1]')
+    if args.stage3_residual_dilation < 0:
+        raise ValueError('--stage3_residual_dilation must be non-negative')
     if args.cam_phase_auto_stop:
         if args.lambda_cam_area <= 0:
             raise ValueError(

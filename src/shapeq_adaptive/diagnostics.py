@@ -76,6 +76,10 @@ class Stage3DiagnosticsMixin:
         threshold = getattr(self.args, 'stage3_residual_cam_threshold', 0.5)
         component, valid = self._main_cam_component(cam, threshold)
         mask = F.interpolate(component.unsqueeze(1), size=image_size, mode='nearest')
+        dilation = getattr(self.args, 'stage3_residual_dilation', 0)
+        if dilation > 0:
+            mask = F.max_pool2d(mask, kernel_size=2 * dilation + 1,
+                                stride=1, padding=dilation)
         return mask, valid
 
     @staticmethod

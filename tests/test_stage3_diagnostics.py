@@ -59,6 +59,18 @@ class Stage3DiagnosticsTest(unittest.TestCase):
         self.assertIsNone(self.image.grad)
         self.assertTrue(probe.bn_matcher.enabled)
 
+    def test_dilation_expands_only_the_component_connected_to_the_cam_peak(self):
+        probe = DiagnosticProbe(stage3_residual_dilation=1)
+        cam = torch.tensor([[[1.0, 0.0, 0.0], [0.0, 0.8, 0.0], [0.0, 0.0, 0.0]],
+                            [[1.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.8]]])
+
+        mask, valid = probe._main_component_image_mask(cam, (6, 6))
+
+        self.assertEqual(valid.tolist(), [True, True])
+        self.assertEqual(mask[0, 0, 3, 3].item(), 1)
+        self.assertEqual(mask[1].sum().item(), 9)
+        self.assertEqual(mask[1, 0, 5, 5].item(), 0)
+
     def test_clean_diagnostic_restores_bn_matcher_on_forward_failure(self):
         probe = DiagnosticProbe()
 
