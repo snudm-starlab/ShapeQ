@@ -558,7 +558,7 @@ class OptimizationLoopMixin:
             if adv_erase_loss is not None:
                 total_loss += args.lambda_adv_erase * adv_erase_loss
 
-        # Carry the current clean CAM mask forward to the next iteration.
+        # Carry the clean and erasing CAM union forward to the next iteration.
         self._finalize_soft_cam_union()
 
         # Gradient clipping (NaN-safe)

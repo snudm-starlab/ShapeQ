@@ -51,7 +51,9 @@ class AdaptiveErasingMixin:
                 pixels = height * width
                 count = min(max(int(pixels * args.cam_erase_ratio), 1),
                             pixels - erased_pixels - 1)
-                mask, erased = self._erase_cam_view(image, round_labels, mask, count)
+                mask, erased = self._erase_cam_view(
+                    image, round_labels, mask, count, active_indices,
+                )
                 erased_pixels += count
 
                 erased_aug = self._random_jitter(
@@ -102,7 +104,7 @@ class AdaptiveErasingMixin:
         margins = torch.cat(round_margins) if round_margins else None
         return total_loss, active_start, margins
 
-    def _erase_cam_view(self, image, labels, previous_mask, count):
+    def _erase_cam_view(self, image, labels, previous_mask, count, active_indices):
         height, width = image.shape[-2:]
         with torch.no_grad():
             fill = image.detach().mean(dim=(2, 3), keepdim=True)
@@ -111,6 +113,8 @@ class AdaptiveErasingMixin:
                 previous_mask, fill, image.detach())
             self.teacher_model(probe)
             cam = self._get_cam_heatmap(labels)
+            if previous_mask is not None:
+                self._accumulate_soft_cam_round(cam, active_indices, (height, width))
             scores = F.interpolate(
                 cam.unsqueeze(1), size=(height, width),
                 mode='bilinear', align_corners=False,

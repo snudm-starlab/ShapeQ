@@ -72,6 +72,15 @@ class SoftCamMixin:
         self._last_soft_cam_area = edge_mask.mean().item()
         return edge_mask.detach()
 
+    def _accumulate_soft_cam_round(self, cam, sample_indices, image_size):
+        """Merge later-round CAMs into the original batch's foreground mask."""
+        current = self._soft_cam_current_union
+        if current is None:
+            return
+        round_mask = self._cam_to_soft_image_mask(cam, image_size)
+        previous = current.index_select(0, sample_indices)
+        current.index_copy_(0, sample_indices, torch.maximum(previous, round_mask))
+
     def _finalize_soft_cam_union(self):
         """이번 iteration union을 EMA에 저장해 다음 iteration에서 사용."""
         current = self._soft_cam_current_union

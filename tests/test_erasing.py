@@ -9,9 +9,10 @@ except ModuleNotFoundError:
     raise unittest.SkipTest('PyTorch is required for erasing tests') from None
 
 from src.shapeq_adaptive.erasing import AdaptiveErasingMixin
+from src.shapeq_adaptive.soft_cam import SoftCamMixin
 
 
-class ErasingProbe(AdaptiveErasingMixin):
+class ErasingProbe(AdaptiveErasingMixin, SoftCamMixin):
     def __init__(self, **overrides):
         settings = dict(cam_erase_ratio=0.25, erase_start_conf=0.0,
                         jitter_padding=0, save_cam_vis=True, lambda_adv_erase=1.0,
@@ -21,6 +22,7 @@ class ErasingProbe(AdaptiveErasingMixin):
         self._erase_jitter_gen = None
         self._last_erased_image = None
         self._last_erase_mask = None
+        self._reset_soft_cam_state()
         self.teacher_inputs = []
         self.round_probabilities = None
 
@@ -112,3 +114,19 @@ class ErasingTest(unittest.TestCase):
         single, full, decayed = results
         self.assertTrue(torch.allclose(decayed[0], (single[0] + full[0]) / 2))
         self.assertTrue(torch.allclose(decayed[1], (single[1] + full[1]) / 2))
+
+    def test_later_cam_updates_only_the_surviving_sample(self):
+        probe = ErasingProbe(erase_k_max=2)
+        probe._soft_cam_current_union = torch.zeros(2, 1, 4, 4)
+        probe.round_probabilities = iter(([0.50, 0.45], [0.40]))
+        latent = torch.full((2, 3, 4, 4), 0.25, requires_grad=True)
+        labels = torch.zeros(2, dtype=torch.long)
+        clean = torch.tensor([0.95, 0.50]).logit()
+
+        probe._run_cam_erasing(latent, labels, torch.stack((clean, torch.zeros_like(clean)), 1))
+
+        self.assertEqual(probe._soft_cam_current_union[0].count_nonzero().item(), 0)
+        self.assertEqual(probe._soft_cam_current_union[1].count_nonzero().item(), 16)
+        self.assertIsNone(probe._soft_cam_ema)
+        probe._finalize_soft_cam_union()
+        self.assertTrue(torch.equal(probe._soft_cam_ema, probe._soft_cam_current_union))
