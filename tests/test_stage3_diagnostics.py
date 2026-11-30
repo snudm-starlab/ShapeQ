@@ -49,7 +49,8 @@ class Stage3DiagnosticsTest(unittest.TestCase):
         self.assertTrue(probe.bn_matcher.enabled)
 
     def test_residual_measurement_uses_main_component_without_input_gradient(self):
-        probe = DiagnosticProbe(use_stage3_residual_metrics=True)
+        probe = DiagnosticProbe(use_stage3_residual_metrics=True,
+                                stage3_residual_mask_feather=1)
 
         _, _, _, residual = probe._clean_stage3_peak_diagnostic(self.image, self.labels)
 
@@ -60,7 +61,8 @@ class Stage3DiagnosticsTest(unittest.TestCase):
         self.assertTrue(probe.bn_matcher.enabled)
 
     def test_dilation_expands_only_the_component_connected_to_the_cam_peak(self):
-        probe = DiagnosticProbe(stage3_residual_dilation=1)
+        probe = DiagnosticProbe(stage3_residual_dilation=1,
+                                stage3_residual_mask_feather=1)
         cam = torch.tensor([[[1.0, 0.0, 0.0], [0.0, 0.8, 0.0], [0.0, 0.0, 0.0]],
                             [[1.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.8]]])
 
@@ -70,6 +72,16 @@ class Stage3DiagnosticsTest(unittest.TestCase):
         self.assertEqual(mask[0, 0, 3, 3].item(), 1)
         self.assertEqual(mask[1].sum().item(), 9)
         self.assertEqual(mask[1, 0, 5, 5].item(), 0)
+
+    def test_feathering_blends_the_mask_boundary_and_preserves_shape(self):
+        probe = DiagnosticProbe(stage3_residual_mask_feather=2)
+        cam = probe._get_cam_heatmap(self.labels)
+
+        mask, _ = probe._main_component_image_mask(cam, (6, 6))
+
+        self.assertEqual(mask.shape, (1, 1, 6, 6))
+        self.assertAlmostEqual(mask[0, 0, 2, 2].item(), 4 / 9)
+        self.assertAlmostEqual(mask[0, 0, 3, 3].item(), 1 / 9)
 
     def test_clean_diagnostic_restores_bn_matcher_on_forward_failure(self):
         probe = DiagnosticProbe()

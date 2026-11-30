@@ -208,6 +208,8 @@ def parse_args():
                     help='relative CAM threshold for the component around its maximum')
     ap.add_argument('--stage3_residual_dilation', type=int, default=0,
                     help='expand the selected region by this many image pixels')
+    ap.add_argument('--stage3_residual_mask_feather', type=int, default=7,
+                    help='average-pooling kernel for the mask boundary (1 for hard edges)')
     ap.add_argument('--use_cam_anchor_grid', action='store_true',
                     help='clean CAM 무게중심을 nearest 3x3 safe anchor에 한 번 고정하고, '
                          'CAM-area ramp로 anchor compactness를 적용')
@@ -394,6 +396,8 @@ def parse_args():
         raise ValueError('--stage3_residual_cam_threshold must be in (0, 1]')
     if args.stage3_residual_dilation < 0:
         raise ValueError('--stage3_residual_dilation must be non-negative')
+    if args.stage3_residual_mask_feather < 1:
+        raise ValueError('--stage3_residual_mask_feather must be positive')
     if args.cam_phase_auto_stop:
         if args.lambda_cam_area <= 0:
             raise ValueError(

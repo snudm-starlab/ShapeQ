@@ -80,6 +80,12 @@ class Stage3DiagnosticsMixin:
         if dilation > 0:
             mask = F.max_pool2d(mask, kernel_size=2 * dilation + 1,
                                 stride=1, padding=dilation)
+        feather = getattr(self.args, 'stage3_residual_mask_feather', 7)
+        if feather > 1:
+            # Keep dimensions fixed by centering an odd kernel on each pixel.
+            feather += int(feather % 2 == 0)
+            mask = F.avg_pool2d(mask, kernel_size=feather, stride=1,
+                                padding=feather // 2)
         return mask, valid
 
     @staticmethod
