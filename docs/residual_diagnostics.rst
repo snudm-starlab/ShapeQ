@@ -49,3 +49,31 @@ indexed by stage, resolution, iteration, and the sample's position in its
 batch. With ``--save_cam_vis``, the stage's ``cam/`` directory contains the
 selected mask, the masked image, and a residual Grad-CAM overlay that marks
 the dominant peak in green when the spatial measurement is valid.
+
+Run a matched ImageNet comparison
+---------------------------------
+
+Run these commands in Bash from the repository root. Both runs enable the
+Stage 3 peak measurement. The second also measures evidence after masking.
+
+.. code-block:: bash
+
+   common=(
+     --dataset imagenet --model_name resnet18 --target_class 281
+     --resolutions 84,140,224 --iters_per_stage 2,2,3
+     --batch_size 2 --total_images 2 --seed 0
+     --use_stage3_peak_metrics --stage3_peak_metric_every 2 --save_cam_vis
+   )
+   run_dir=outputs/shapeq/residual_check
+
+   python src/shapeq.py "${common[@]}" --output_dir "$run_dir/baseline"
+   python src/shapeq.py "${common[@]}" --use_stage3_residual_metrics \
+     --stage3_residual_dilation 2 --stage3_residual_mask_feather 5 \
+     --output_dir "$run_dir/residual"
+
+At a fixed seed and with the same teacher and device, the final images
+from the two runs should match. The residual run should have eight sample
+rows in ``stage3_residual_history_batch0000.tsv``. There are two samples
+and four scheduled measurements across the three stages. Compare the
+residual overlay with the original Stage 3 peak overlay in
+``residual/stage2_224x224/cam/``.
