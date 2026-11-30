@@ -31,6 +31,8 @@ def parse_args():
                     help='minimum erased-view target confidence to continue')
     ap.add_argument('--erase_conf_drop', type=float, default=0.6,
                     help='minimum retained fraction of the previous target confidence')
+    ap.add_argument('--erase_round_decay', type=float, default=1.0,
+                    help='multiplier applied to the loss weight in each later round')
     ap.add_argument('--erase_loss_mode', choices=('ce', 'target_margin'),
                     default='ce', help='objective for the masked teacher view')
     ap.add_argument('--erase_margin', type=float, default=1.0,
@@ -240,6 +242,8 @@ def parse_args():
         raise ValueError('--erase_conf_abs must be in [0, 1]')
     if not 0 <= args.erase_conf_drop <= 1:
         raise ValueError('--erase_conf_drop must be in [0, 1]')
+    if not 0 <= args.erase_round_decay <= 1:
+        raise ValueError('--erase_round_decay must be in [0, 1]')
     if not math.isfinite(args.erase_margin) or args.erase_margin < 0:
         raise ValueError('--erase_margin must be finite and non-negative')
     if not 0 <= args.erase_min_stage < len(args.resolutions):

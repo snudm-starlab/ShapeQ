@@ -98,3 +98,17 @@ class ErasingTest(unittest.TestCase):
 
         self.assertEqual([len(image) for image in probe.teacher_inputs], [3, 3, 1, 1, 1, 1])
         self.assertEqual((~probe._last_erase_mask.flatten(1)).sum(1).tolist(), [4, 4, 12])
+
+    def test_round_decay_weights_both_loss_and_gradient(self):
+        results = []
+        for rounds, decay in ((1, 1.0), (2, 1.0), (2, 0.5)):
+            probe = ErasingProbe(erase_k_max=rounds, erase_round_decay=decay)
+            latent = torch.full((1, 3, 4, 4), 0.25, requires_grad=True)
+            loss, _, _ = probe._run_cam_erasing(
+                latent, torch.zeros(1, dtype=torch.long), torch.zeros(1, 2),
+            )
+            results.append((loss, latent.grad))
+
+        single, full, decayed = results
+        self.assertTrue(torch.allclose(decayed[0], (single[0] + full[0]) / 2))
+        self.assertTrue(torch.allclose(decayed[1], (single[1] + full[1]) / 2))

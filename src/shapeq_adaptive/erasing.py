@@ -18,6 +18,7 @@ class AdaptiveErasingMixin:
         batch_size = labels.shape[0]
         save_cam_vis = getattr(args, 'save_cam_vis', False)
         max_rounds = getattr(args, 'erase_k_max', 1)
+        round_decay = getattr(args, 'erase_round_decay', 1.0)
         active_indices = torch.arange(batch_size, device=labels.device)
         previous_conf = None
         if args.erase_start_conf > 0 or max_rounds > 1:
@@ -65,7 +66,7 @@ class AdaptiveErasingMixin:
                 else:
                     loss = F.cross_entropy(logits, round_labels, reduction='sum')
                 # Keep each sample's weight independent of the active count.
-                round_loss = loss / batch_size
+                round_loss = (loss / batch_size) * round_decay ** round_idx
                 (args.lambda_adv_erase * round_loss).backward()
                 measured_loss = round_loss.detach()
                 total_loss = (measured_loss if total_loss is None
