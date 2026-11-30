@@ -97,6 +97,19 @@ class Stage3DiagnosticsTest(unittest.TestCase):
         self.assertTrue(math.isnan(residual['metrics']['stage3_residual_margin_ratio']))
         self.assertEqual(residual['metrics']['stage3_target_retained_ratio'], 0)
 
+    def test_spatial_metrics_measure_peak_offset_and_exclude_empty_maps(self):
+        clean = torch.tensor([[[1.0, 0.0], [0.0, 0.0]]]).expand(2, -1, -1)
+        erased = torch.tensor([[[0.5, 0.0], [0.0, 1.0]], [[0.0, 0.0], [0.0, 0.0]]])
+
+        metrics, valid = DiagnosticProbe._stage3_residual_spatial_measurements(
+            clean, erased, clean.unsqueeze(1), torch.ones(2, dtype=torch.bool),
+        )
+
+        self.assertEqual(valid.tolist(), [True, False])
+        self.assertAlmostEqual(metrics['stage3_residual_peak_shift'][0].item(), math.sqrt(2))
+        self.assertAlmostEqual(metrics['stage3_residual_cam_outside_mass'][0].item(), 2 / 3)
+        self.assertEqual(metrics['stage3_residual_peak_outside_ratio'][0].item(), 1)
+
     def test_clean_diagnostic_restores_bn_matcher_on_forward_failure(self):
         probe = DiagnosticProbe()
 

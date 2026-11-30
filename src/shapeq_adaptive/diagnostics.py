@@ -9,6 +9,7 @@ import torch.nn.functional as F
 
 STAGE3_RESIDUAL_METRICS = (
     'stage3_residual_valid_ratio',
+    'stage3_residual_spatial_valid_ratio',
     'stage3_main_mask_area',
     'stage3_clean_target_logit',
     'stage3_erased_target_logit',
@@ -18,6 +19,9 @@ STAGE3_RESIDUAL_METRICS = (
     'stage3_residual_margin_ratio',
     'stage3_residual_confidence_ratio',
     'stage3_target_retained_ratio',
+    'stage3_residual_peak_shift',
+    'stage3_residual_peak_outside_ratio',
+    'stage3_residual_cam_outside_mass',
 )
 
 
@@ -101,12 +105,17 @@ class Stage3DiagnosticsMixin:
         return values[valid].float().mean().item()
 
     @torch.no_grad()
-    def _stage3_residual_diagnostic(self, image, labels, clean_output, clean_cam):
+    def _stage3_residual_diagnostic(self, image, labels, clean_output, clean_cam,
+                                    clean_gradcam):
         """Measure the target margin after filling the main CAM region."""
         mask, valid = self._main_component_image_mask(clean_cam, image.shape[-2:])
         fill = image.mean(dim=(2, 3), keepdim=True)
         erased = image * (1 - mask) + fill * mask
-        erased_output = self.teacher_model(erased)
+        with torch.enable_grad():
+            erased_input = erased.detach().requires_grad_(True)
+            erased_output = self.teacher_model(erased_input)
+            erased_gradcam = self._stage3_gradcam_from_output(erased_output, labels)
+        erased_output = erased_output.detach()
         label_indices = labels.unsqueeze(1)
         clean_target = clean_output.gather(1, label_indices).squeeze(1)
         erased_target = erased_output.gather(1, label_indices).squeeze(1)
@@ -132,7 +141,38 @@ class Stage3DiagnosticsMixin:
             for name, values in measurements.items()
         }
         metrics['stage3_residual_valid_ratio'] = valid.float().mean().item()
+        spatial, spatial_valid = self._stage3_residual_spatial_measurements(
+            clean_gradcam, erased_gradcam, mask, valid,
+        )
+        metrics.update({name: self._masked_tensor_mean(values, spatial_valid)
+                        for name, values in spatial.items()})
+        metrics['stage3_residual_spatial_valid_ratio'] = spatial_valid.float().mean().item()
         return {'metrics': metrics}
+
+    @staticmethod
+    def _stage3_residual_spatial_measurements(clean, erased, mask, valid):
+        height, width = erased.shape[-2:]
+        mask = F.interpolate(mask, size=(height, width), mode='bilinear',
+                             align_corners=False).flatten(1)
+        clean_flat = clean.flatten(1)
+        erased_flat = erased.flatten(1)
+        clean_peak = clean_flat.argmax(1)
+        erased_peak = erased_flat.argmax(1)
+        clean_mass = clean_flat.sum(1)
+        erased_mass = erased_flat.sum(1)
+        spatial_valid = (valid & (clean_mass > 1e-8) & (erased_mass > 1e-8)
+                         & clean_mass.isfinite() & erased_mass.isfinite())
+        dy = ((erased_peak // width - clean_peak // width).float()
+              / max(height - 1, 1))
+        dx = ((erased_peak % width - clean_peak % width).float()
+              / max(width - 1, 1))
+        outside_peak = mask.gather(1, erased_peak.unsqueeze(1)).squeeze(1) < 0.5
+        outside_mass = (erased_flat * (1 - mask)).sum(1) / erased_mass.clamp_min(1e-8)
+        return ({
+            'stage3_residual_peak_shift': (dx.square() + dy.square()).sqrt(),
+            'stage3_residual_peak_outside_ratio': outside_peak.float(),
+            'stage3_residual_cam_outside_mass': outside_mass,
+        }, spatial_valid)
 
     @staticmethod
     def _spatial_peak_metrics(gradcam_norm, count_threshold, min_distance):
@@ -249,6 +289,7 @@ class Stage3DiagnosticsMixin:
             if measure_residual:
                 residual = self._stage3_residual_diagnostic(
                     image.detach(), labels, clean_output.detach(), clean_cam,
+                    gradcam,
                 )
         finally:
             self.bn_matcher.enabled = previous_bn_enabled
