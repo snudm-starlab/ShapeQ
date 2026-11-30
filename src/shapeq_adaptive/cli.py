@@ -202,6 +202,10 @@ def parse_args():
                     help='peak count에 포함할 main-peak 대비 상대 강도')
     ap.add_argument('--stage3_peak_min_distance', type=float, default=0.25,
                     help='별개 peak로 인정할 정규화 최소 Euclidean 거리')
+    ap.add_argument('--use_stage3_residual_metrics', action='store_true',
+                    help='measure target evidence after masking the main CAM region')
+    ap.add_argument('--stage3_residual_cam_threshold', type=float, default=0.5,
+                    help='relative CAM threshold for the component around its maximum')
     ap.add_argument('--use_cam_anchor_grid', action='store_true',
                     help='clean CAM 무게중심을 nearest 3x3 safe anchor에 한 번 고정하고, '
                          'CAM-area ramp로 anchor compactness를 적용')
@@ -382,6 +386,10 @@ def parse_args():
     if not 0 < args.stage3_peak_min_distance <= math.sqrt(2):
         raise ValueError(
             '--stage3_peak_min_distance must be in (0, sqrt(2)]')
+    if args.use_stage3_residual_metrics and not args.use_stage3_peak_metrics:
+        raise ValueError('--use_stage3_residual_metrics requires --use_stage3_peak_metrics')
+    if not 0 < args.stage3_residual_cam_threshold <= 1:
+        raise ValueError('--stage3_residual_cam_threshold must be in (0, 1]')
     if args.cam_phase_auto_stop:
         if args.lambda_cam_area <= 0:
             raise ValueError(

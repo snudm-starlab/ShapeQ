@@ -2,6 +2,8 @@
 
 import os
 
+from .diagnostics import STAGE3_RESIDUAL_METRICS
+
 
 class AdaptiveHistoryMixin:
     def _save_loss_history(self, loss_history, batch_idx=0):
@@ -20,6 +22,11 @@ class AdaptiveHistoryMixin:
         record_rounds = record_erasing and getattr(self.args, 'erase_k_max', 1) > 1
         if record_rounds:
             erase_columns += '\terase_rounds_mean\terase_rounds_min\terase_rounds_max\terase_round_hist'
+        record_residual = getattr(self.args, 'use_stage3_residual_metrics', False)
+        residual_columns = ''
+        if record_residual:
+            residual_columns = '\tstage3_residual_measured' + ''.join(
+                f'\t{name}' for name in STAGE3_RESIDUAL_METRICS)
         with open(loss_path, 'w') as f:
             f.write(
                 "stage\tresolution\titeration\ttotal\tonehot\tbn\ttv\tcam\t"
@@ -56,7 +63,7 @@ class AdaptiveHistoryMixin:
                 "stage3_second_peak_ratio\t"
                 "stage3_secondary_distance\t"
                 "stage3_multi_peak_ratio\t"
-                f"stage3_gradcam_height\tstage3_gradcam_width{erase_columns}\n"
+                f"stage3_gradcam_height\tstage3_gradcam_width{erase_columns}{residual_columns}\n"
             )
             for m in loss_history:
                 erase_values = ''
@@ -71,6 +78,10 @@ class AdaptiveHistoryMixin:
                                      f"\t{m.get('erase_rounds_min', 0)}"
                                      f"\t{m.get('erase_rounds_max', 0)}"
                                      f"\t{m.get('erase_round_hist', '')}")
+                residual_values = ''
+                if record_residual:
+                    residual_values = f"\t{m.get('stage3_residual_measured', 0)}" + ''.join(
+                        f"\t{m.get(name, float('nan')):.6f}" for name in STAGE3_RESIDUAL_METRICS)
                 f.write(
                     f"{m['stage']}\t{m['resolution']}\t{m['iteration']}\t"
                     f"{m['total']:.6f}\t{m['onehot']:.6f}\t"
@@ -137,6 +148,6 @@ class AdaptiveHistoryMixin:
                     f"{m.get('stage3_secondary_distance', float('nan')):.6f}\t"
                     f"{m.get('stage3_multi_peak_ratio', float('nan')):.6f}\t"
                     f"{m.get('stage3_gradcam_height', 0)}\t"
-                    f"{m.get('stage3_gradcam_width', 0)}{erase_values}\n"
+                    f"{m.get('stage3_gradcam_width', 0)}{erase_values}{residual_values}\n"
                 )
         print(f"  -> Loss history 저장: {loss_path}")

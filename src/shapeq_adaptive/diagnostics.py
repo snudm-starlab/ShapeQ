@@ -7,6 +7,13 @@ import torch
 import torch.nn.functional as F
 
 
+STAGE3_RESIDUAL_METRICS = (
+    'stage3_residual_valid_ratio',
+    'stage3_main_mask_area',
+    'stage3_margin_drop',
+)
+
+
 class Stage3DiagnosticsMixin:
     def _stage3_gradcam_from_output(self, output, labels):
         """Target logit의 stage3 Grad-CAM을 gradient와 분리해 반환한다.
@@ -35,6 +42,61 @@ class Stage3DiagnosticsMixin:
         gradcam_norm = gradcam_norm.view_as(gradcam)
         valid = (peak > 1e-8).to(gradcam_norm.dtype).view(-1, 1, 1)
         return (gradcam_norm * valid).detach()
+
+    @staticmethod
+    def _main_cam_component(cam, threshold):
+        """Find the eight-connected region containing each CAM maximum."""
+        detached = cam.detach().to(device='cpu', dtype=torch.float32)
+        batch, height, width = detached.shape
+        components = torch.zeros_like(detached)
+        valid = torch.zeros(batch, dtype=torch.bool)
+
+        for sample_idx, sample in enumerate(detached):
+            peak = float(sample.max())
+            if not math.isfinite(peak) or peak <= 1e-8:
+                continue
+            valid[sample_idx] = True
+            remaining = sample >= peak * threshold
+            y, x = divmod(int(sample.flatten().argmax()), width)
+            remaining[y, x] = False
+            stack = [(y, x)]
+            while stack:
+                y, x = stack.pop()
+                components[sample_idx, y, x] = 1
+                for ny in range(max(y - 1, 0), min(y + 2, height)):
+                    for nx in range(max(x - 1, 0), min(x + 2, width)):
+                        if remaining[ny, nx]:
+                            remaining[ny, nx] = False
+                            stack.append((ny, nx))
+
+        return (components.to(device=cam.device, dtype=cam.dtype),
+                valid.to(cam.device))
+
+    def _main_component_image_mask(self, cam, image_size):
+        threshold = getattr(self.args, 'stage3_residual_cam_threshold', 0.5)
+        component, valid = self._main_cam_component(cam, threshold)
+        mask = F.interpolate(component.unsqueeze(1), size=image_size, mode='nearest')
+        return mask, valid
+
+    @staticmethod
+    def _masked_tensor_mean(values, valid):
+        """Average only samples with a valid measurement."""
+        return values[valid].float().mean().item()
+
+    @torch.no_grad()
+    def _stage3_residual_diagnostic(self, image, labels, clean_output, clean_cam):
+        """Measure the target margin after filling the main CAM region."""
+        mask, valid = self._main_component_image_mask(clean_cam, image.shape[-2:])
+        fill = image.mean(dim=(2, 3), keepdim=True)
+        erased = image * (1 - mask) + fill * mask
+        erased_output = self.teacher_model(erased)
+        clean_margin = self._target_logit_margin(clean_output, labels)
+        erased_margin = self._target_logit_margin(erased_output, labels)
+        return {'metrics': {
+            'stage3_residual_valid_ratio': valid.float().mean().item(),
+            'stage3_main_mask_area': self._masked_tensor_mean(mask.mean((1, 2, 3)), valid),
+            'stage3_margin_drop': self._masked_tensor_mean(clean_margin - erased_margin, valid),
+        }}
 
     @staticmethod
     def _spatial_peak_metrics(gradcam_norm, count_threshold, min_distance):
@@ -138,12 +200,20 @@ class Stage3DiagnosticsMixin:
         """Jitter 없는 생성 이미지에서 metric-only Grad-CAM을 계산한다."""
         previous_bn_enabled = self.bn_matcher.enabled
         self.bn_matcher.enabled = False
+        measure_residual = getattr(self.args, 'use_stage3_residual_metrics', False)
+        residual = None
         try:
             with torch.enable_grad():
                 clean_image = image.detach().requires_grad_(True)
                 clean_output = self.teacher_model(clean_image)
+                if measure_residual:
+                    clean_cam = self._get_cam_heatmap(labels).detach()
                 gradcam = self._stage3_gradcam_from_output(
                     clean_output, labels)
+            if measure_residual:
+                residual = self._stage3_residual_diagnostic(
+                    image.detach(), labels, clean_output.detach(), clean_cam,
+                )
         finally:
             self.bn_matcher.enabled = previous_bn_enabled
 
@@ -154,11 +224,11 @@ class Stage3DiagnosticsMixin:
             min_distance=float(getattr(
                 self.args, 'stage3_peak_min_distance', 0.25)),
         )
-        return gradcam, metrics, rank_map
+        return gradcam, metrics, rank_map, residual
 
     def _record_clean_stage3_peak_diagnostic(
             self, image, labels, stage_idx, resolution, iteration):
-        gradcam, metrics, _ = self._clean_stage3_peak_diagnostic(
+        gradcam, metrics, _, residual = self._clean_stage3_peak_diagnostic(
             image, labels)
         self._last_stage3_peak_measured = 1
         self._last_stage3_peak_count = metrics['peak_count']
@@ -168,3 +238,4 @@ class Stage3DiagnosticsMixin:
         self._last_stage3_multi_peak_ratio = metrics['multi_peak_ratio']
         self._last_stage3_gradcam_height = int(gradcam.shape[-2])
         self._last_stage3_gradcam_width = int(gradcam.shape[-1])
+        self._last_stage3_residual_metrics = None if residual is None else residual['metrics']

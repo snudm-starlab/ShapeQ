@@ -5,6 +5,8 @@ from typing import Any
 
 import numpy as np
 
+from .diagnostics import STAGE3_RESIDUAL_METRICS
+
 
 @dataclass
 class StepArtifacts:
@@ -218,7 +220,7 @@ class StepOutputMixin:
         grad_norm = step.grad_norm
         histogram = step.erase_round_hist
         observed_rounds = [rounds for rounds, count in enumerate(histogram) if count]
-        return {
+        record = {
             'total': total_loss.item(),
             'adv_erase': step.adv_erase_loss,
             'erase_active_start': step.erase_active_start,
@@ -335,3 +337,9 @@ class StepOutputMixin:
             'stage3_gradcam_width': getattr(
                 self, '_last_stage3_gradcam_width', 0),
         }
+        if getattr(self.args, 'use_stage3_residual_metrics', False):
+            residual = self._last_stage3_residual_metrics
+            record['stage3_residual_measured'] = int(residual is not None)
+            record.update({name: (residual[name] if residual is not None else float('nan'))
+                           for name in STAGE3_RESIDUAL_METRICS})
+        return record

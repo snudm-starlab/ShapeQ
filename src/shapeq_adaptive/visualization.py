@@ -111,7 +111,7 @@ class AdaptiveVisualizationMixin:
         if getattr(self.args, 'use_stage3_peak_metrics', False):
             with torch.no_grad():
                 image = self._latent_to_image(latent)
-            gradcam, peak_metrics, rank_map = (
+            gradcam, peak_metrics, rank_map, _ = (
                 self._clean_stage3_peak_diagnostic(image, labels))
             gradcam_up = F.interpolate(
                 gradcam.unsqueeze(1), size=image.shape[-2:],

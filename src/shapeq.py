@@ -101,6 +101,7 @@ class ShapeQGenerator(
         self._last_stage3_multi_peak_ratio = float('nan')
         self._last_stage3_gradcam_height = 0
         self._last_stage3_gradcam_width = 0
+        self._last_stage3_residual_metrics = None
 
 
     def optimize(self, batch_idx=0):

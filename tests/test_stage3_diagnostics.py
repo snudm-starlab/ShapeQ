@@ -26,6 +26,9 @@ class DiagnosticProbe(Stage3DiagnosticsMixin, AdaptiveCommonMixin):
         target = self._cam_stage3_features.mean((1, 2, 3))
         return torch.stack((target, -target), dim=1)
 
+    def _get_cam_heatmap(self, labels):
+        return torch.tensor([[[1.0, 0.0], [0.0, 0.0]]]).expand(len(labels), -1, -1)
+
 
 class Stage3DiagnosticsTest(unittest.TestCase):
     def setUp(self):
@@ -36,11 +39,23 @@ class Stage3DiagnosticsTest(unittest.TestCase):
     def test_clean_diagnostic_does_not_backpropagate_to_input(self):
         probe = DiagnosticProbe()
 
-        gradcam, _, rank_map = probe._clean_stage3_peak_diagnostic(self.image, self.labels)
+        gradcam, _, rank_map, residual = probe._clean_stage3_peak_diagnostic(self.image, self.labels)
 
         self.assertEqual(gradcam.shape, (1, 4, 4))
         self.assertEqual(rank_map.flatten()[-1].item(), 1)
         self.assertFalse(gradcam.requires_grad)
+        self.assertIsNone(self.image.grad)
+        self.assertIsNone(residual)
+        self.assertTrue(probe.bn_matcher.enabled)
+
+    def test_residual_measurement_uses_main_component_without_input_gradient(self):
+        probe = DiagnosticProbe(use_stage3_residual_metrics=True)
+
+        _, _, _, residual = probe._clean_stage3_peak_diagnostic(self.image, self.labels)
+
+        self.assertEqual(residual['metrics']['stage3_main_mask_area'], 0.25)
+        self.assertEqual(residual['metrics']['stage3_residual_valid_ratio'], 1.0)
+        self.assertLess(residual['metrics']['stage3_margin_drop'], 0)
         self.assertIsNone(self.image.grad)
         self.assertTrue(probe.bn_matcher.enabled)
 
