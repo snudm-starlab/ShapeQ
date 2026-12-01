@@ -12,6 +12,7 @@ case "${DATASET}" in
         PROFILE_STAGES_ITERS="2500,2500,3500"
         PROFILE_LR="0.02"
         PROFILE_PATCH="16"
+        PROFILE_FOREGROUND_PATCH="56"
         PROFILE_LOWPASS_SIZE="56"
         PROFILE_LOWPASS_SIZES="28,40,56"
         PROFILE_GRID_SIZE="6"
@@ -29,6 +30,7 @@ case "${DATASET}" in
         PROFILE_STAGES_ITERS="1500,1500,2500"
         PROFILE_LR="0.01"
         PROFILE_PATCH="8"
+        PROFILE_FOREGROUND_PATCH="8"
         PROFILE_LOWPASS_SIZE="16"
         PROFILE_LOWPASS_SIZES="8,12,16"
         PROFILE_GRID_SIZE="4"
@@ -159,13 +161,10 @@ ERASE_MIN_STAGE="${ERASE_MIN_STAGE:-1}"
 ERASE_EVERY="${ERASE_EVERY:-1}"
 
 case "$STRUCTURAL_PRESET" in
-    0) ;;
-    1)
+    1|2)
         L_EDGE=0
         SOFT_CAM_EDGE=0
         L_SHAPE=0.05
-        SHAPE_LOSS_MODE=target_margin
-        SHAPE_MARGIN=0.5
         SHAPE_START_CONF=0.3
         SHAPE_MIN_STAGE=0
         SHAPE_WARMUP_ITERS=0
@@ -180,6 +179,22 @@ case "$STRUCTURAL_PRESET" in
         ERASE_EVERY=2
         CAM_AREA_WARMUP_ITERS=100
         CAM_AREA_RAMP_ITERS=400
+        ;;
+esac
+
+case "$STRUCTURAL_PRESET" in
+    0) ;;
+    1)
+        SHAPE_LOSS_MODE=target_margin
+        SHAPE_MARGIN=0.5
+        ;;
+    2)
+        SHAPE_LOSS_MODE=cam_relative_margin
+        SHAPE_MARGIN=1.0
+        PATCH="${PRESET2_PATCH:-${PROFILE_FOREGROUND_PATCH}}"
+        SHAPE_CAM_MASS=0.7
+        SHAPE_CAM_MIN_PATCHES=3
+        SHAPE_CAM_MAX_PATCHES=8
         ;;
     *)
         echo "Unsupported STRUCTURAL_PRESET: $STRUCTURAL_PRESET." >&2
