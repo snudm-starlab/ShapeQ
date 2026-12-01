@@ -14,6 +14,9 @@ uses the full run's ``--total_images`` and ``--batch_size`` to calculate the
 global batch indices. Set a separate output directory for each process so its
 stage previews stay with its own results.
 
+The :doc:`generation_launcher` can calculate these ranges from ``SHARD_ID``
+and ``NUM_SHARDS``.
+
 The following commands split eight images into two ranges of two batches.
 ``--balanced_labels`` assigns classes across the full eight-image schedule
 and requires ``--total_images`` to be divisible by ``--batch_size``.

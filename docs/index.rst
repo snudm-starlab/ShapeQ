@@ -12,6 +12,7 @@ the original training images.
    installation
    quickstart
    generation
+   generation_launcher
    cli
    reproducibility
    cam_erasing
