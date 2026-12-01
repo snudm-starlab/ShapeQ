@@ -239,6 +239,11 @@ case "$STRUCTURAL_PRESET" in
         ;;
 esac
 
+PRESET_SUFFIX=""
+if [[ "$STRUCTURAL_PRESET" != 0 ]]; then
+    PRESET_SUFFIX="_preset${STRUCTURAL_PRESET}"
+fi
+
 CONTROL_SUFFIX=""
 case "$NO_SHAPE_CONTROL" in
     0) ;;
@@ -287,7 +292,8 @@ if [[ -n "$SHARD_ID" || -n "$NUM_SHARDS" ]]; then
 fi
 
 # Use the caller's working directory for relative outputs and checkpoints.
-OUT="${OUT:-./outputs/adaptive_erase/${MODEL}_cls${TARGET_CLASS}_seed${SEED}${CONTROL_SUFFIX}${SHARD_SUFFIX}}"
+DEFAULT_OUT="./outputs/adaptive_erase/${MODEL}_cls${TARGET_CLASS}_seed${SEED}"
+OUT="${OUT:-${DEFAULT_OUT}${PRESET_SUFFIX}${CONTROL_SUFFIX}${SHARD_SUFFIX}}"
 
 CAM_ANCHOR_ARGS=()
 if [[ "${USE_CAM_ANCHOR_GRID}" == "1" ]]; then
