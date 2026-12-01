@@ -161,7 +161,7 @@ ERASE_MIN_STAGE="${ERASE_MIN_STAGE:-1}"
 ERASE_EVERY="${ERASE_EVERY:-1}"
 
 case "$STRUCTURAL_PRESET" in
-    1|2)
+    1|2|4)
         L_EDGE=0
         SOFT_CAM_EDGE=0
         L_SHAPE=0.05
@@ -195,6 +195,11 @@ case "$STRUCTURAL_PRESET" in
         SHAPE_CAM_MASS=0.7
         SHAPE_CAM_MIN_PATCHES=3
         SHAPE_CAM_MAX_PATCHES=8
+        ;;
+    4)
+        SHAPE_LOSS_MODE=multiscale_lowpass_margin
+        SHAPE_MARGIN=1.0
+        SHAPE_LOWPASS_SIZES="${PRESET4_LOWPASS_SIZES:-${PROFILE_LOWPASS_SIZES}}"
         ;;
     *)
         echo "Unsupported STRUCTURAL_PRESET: $STRUCTURAL_PRESET." >&2
