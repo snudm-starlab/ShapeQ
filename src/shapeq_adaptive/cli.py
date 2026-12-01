@@ -80,10 +80,10 @@ def parse_args():
                     help='CAM foreground shuffle에 필요한 최소 macro-patch 수')
     ap.add_argument('--shape_cam_max_patches', type=int, default=8,
                     help='CAM foreground로 선택할 최대 macro-patch 수')
-    ap.add_argument('--shape_lowpass_size', type=int, default=56,
-                    help='lowpass_margin의 downsample 해상도')
-    ap.add_argument('--shape_lowpass_sizes', type=str, default='28,40,56',
-                    help='multiscale_lowpass_margin에서 순환할 해상도 목록')
+    ap.add_argument('--shape_lowpass_size', type=int, default=None,
+                    help='low-pass size (default: 56 for ImageNet, 16 for CIFAR)')
+    ap.add_argument('--shape_lowpass_sizes', type=str, default=None,
+                    help='comma-separated low-pass sizes (default: dataset profile)')
     ap.add_argument('--shape_negative_margin', type=float, default=0.0,
                     help='controlled_local_shape negative view의 target-margin 상한')
     ap.add_argument('--shape_grid_size', type=int, default=6,
@@ -222,6 +222,10 @@ def parse_args():
     args = base_parse_args(remaining, help_parent=help_parent)
     for key, val in vars(adaptive_ns).items():
         setattr(args, key, val)
+    if args.shape_lowpass_size is None:
+        args.shape_lowpass_size = 56 if args.dataset == 'imagenet' else 16
+    if args.shape_lowpass_sizes is None:
+        args.shape_lowpass_sizes = ('28,40,56' if args.dataset == 'imagenet' else '8,12,16')
     try:
         args.shape_lowpass_sizes = [
             int(value.strip())
