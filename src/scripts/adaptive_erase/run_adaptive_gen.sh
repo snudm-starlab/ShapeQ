@@ -20,8 +20,22 @@ case "${DATASET}" in
         PROFILE_BILATERAL_SIGMA_SPACE="75.0"
         PROFILE_EDGE_ENTROPY="8.7"
         ;;
+    cifar100)
+        PROFILE_MODEL="resnet34_cifar100"
+        PROFILE_STAGES_RES="12,20,32"
+        PROFILE_STAGES_ITERS="1500,1500,2500"
+        PROFILE_LR="0.01"
+        PROFILE_PATCH="8"
+        PROFILE_FOREGROUND_PATCH="8"
+        PROFILE_LOWPASS_SIZE="16"
+        PROFILE_LOWPASS_SIZES="8,12,16"
+        PROFILE_GRID_SIZE="4"
+        PROFILE_SOFT_CAM_DILATION="3"
+        PROFILE_BILATERAL_SIGMA_SPACE="11.0"
+        PROFILE_EDGE_ENTROPY="6.0"
+        ;;
     *)
-        echo "DATASET must be imagenet." >&2
+        echo "DATASET must be imagenet or cifar100." >&2
         exit 2
         ;;
 esac
