@@ -77,3 +77,34 @@ rows in ``stage3_residual_history_batch0000.tsv``. There are two samples
 and four scheduled measurements across the three stages. Compare the
 residual overlay with the original Stage 3 peak overlay in
 ``residual/stage2_224x224/cam/``.
+
+Inspect the CAM growth schedule
+-------------------------------
+
+Preset 6 of the :doc:`generation_launcher` enables both diagnostics and
+adds a three-phase CAM schedule to generation.
+
+* During ``seed``, the compactness objective concentrates the CAM while
+  the area objective is inactive. This lasts through stage 0 and the first
+  100 iterations of stage 1.
+* During ``grow``, the target area band moves from ``0.10–0.15`` to
+  ``0.30–0.40`` by default. The target interpolates over 1,500 iterations
+  after warm-up in stage 1 and reaches the final band by stage 2.
+* During ``refine``, the area and compactness losses are switched off.
+  The transition can occur in the final stage after the final band is in
+  effect and a full stability window meets the area, classification, and
+  largest-connected-component criteria.
+
+This CIFAR10 example runs through the seed and grow phases on CPU.
+
+.. code-block:: bash
+
+   DATASET=cifar10 GPU=-1 TARGET_CLASS=7 BATCH=1 TOTAL=1 SEED=0 \
+     STRUCTURAL_PRESET=6 STAGES_ITERS=2,104,3 STAGE3_PEAK_EVERY=50 \
+     OUT=outputs/shapeq/cam_growth bash src/scripts/adaptive_erase/run_adaptive_gen.sh
+
+Inspect ``cam_phase``, ``cam_area_target_min``, ``cam_area_target_max``, and
+``cam_area_weight`` in ``loss_history_batch0000.txt`` to follow the schedule.
+For longer runs, the ``cam_phase_window_*`` fields show the rolling values
+used to decide whether to enter refinement. The residual TSV and CAM
+previews described above remain available throughout the schedule.
