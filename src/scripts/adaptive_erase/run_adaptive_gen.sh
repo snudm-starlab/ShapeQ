@@ -12,7 +12,6 @@ case "${DATASET}" in
         PROFILE_STAGES_ITERS="2500,2500,3500"
         PROFILE_LR="0.02"
         PROFILE_PATCH="16"
-        PROFILE_FOREGROUND_PATCH="56"
         PROFILE_LOWPASS_SIZE="56"
         PROFILE_LOWPASS_SIZES="28,40,56"
         PROFILE_GRID_SIZE="6"
@@ -30,7 +29,6 @@ case "${DATASET}" in
         PROFILE_STAGES_ITERS="1500,1500,2500"
         PROFILE_LR="0.01"
         PROFILE_PATCH="8"
-        PROFILE_FOREGROUND_PATCH="8"
         PROFILE_LOWPASS_SIZE="16"
         PROFILE_LOWPASS_SIZES="8,12,16"
         PROFILE_GRID_SIZE="4"
@@ -58,6 +56,7 @@ TOTAL="${TOTAL:-640}"
 BALANCED_LABELS="${BALANCED_LABELS:-1}"
 SEED="${SEED:-0}"
 GPU="${GPU:-0}"
+NO_SHAPE_CONTROL="${NO_SHAPE_CONTROL:-0}"
 BATCH_START="${BATCH_START:-}"
 BATCH_END="${BATCH_END:-}"
 SHARD_ID="${SHARD_ID:-}"
@@ -158,6 +157,19 @@ ERASE_START_CONF="${ERASE_START_CONF:-0.3}"
 ERASE_MIN_STAGE="${ERASE_MIN_STAGE:-1}"
 ERASE_EVERY="${ERASE_EVERY:-1}"
 
+CONTROL_SUFFIX=""
+case "$NO_SHAPE_CONTROL" in
+    0) ;;
+    1)
+        L_SHAPE=0
+        CONTROL_SUFFIX="_noshape"
+        ;;
+    *)
+        echo "NO_SHAPE_CONTROL must be 0 or 1." >&2
+        exit 2
+        ;;
+esac
+
 SHARD_SUFFIX=""
 if [[ -n "$SHARD_ID" || -n "$NUM_SHARDS" ]]; then
     if [[ ! "$SHARD_ID" =~ ^(0|[1-9][0-9]*)$ || ! "$NUM_SHARDS" =~ ^[1-9][0-9]*$ ]]; then
@@ -193,7 +205,7 @@ if [[ -n "$SHARD_ID" || -n "$NUM_SHARDS" ]]; then
 fi
 
 # Use the caller's working directory for relative outputs and checkpoints.
-OUT="${OUT:-./outputs/adaptive_erase/${MODEL}_cls${TARGET_CLASS}_seed${SEED}${SHARD_SUFFIX}}"
+OUT="${OUT:-./outputs/adaptive_erase/${MODEL}_cls${TARGET_CLASS}_seed${SEED}${CONTROL_SUFFIX}${SHARD_SUFFIX}}"
 
 CAM_ANCHOR_ARGS=()
 if [[ "${USE_CAM_ANCHOR_GRID}" == "1" ]]; then
