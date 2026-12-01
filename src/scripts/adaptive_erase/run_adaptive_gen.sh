@@ -161,7 +161,7 @@ ERASE_MIN_STAGE="${ERASE_MIN_STAGE:-1}"
 ERASE_EVERY="${ERASE_EVERY:-1}"
 
 case "$STRUCTURAL_PRESET" in
-    1|2|4)
+    1|2|4|5)
         L_EDGE=0
         SOFT_CAM_EDGE=0
         L_SHAPE=0.05
@@ -170,15 +170,17 @@ case "$STRUCTURAL_PRESET" in
         SHAPE_WARMUP_ITERS=0
         SHAPE_RAMP_ITERS=300
         SHAPE_RAMP_ONCE=1
-        L_ERASE=0.05
-        ERASE_LOSS_MODE=target_margin
-        ERASE_MARGIN=1.0
-        ERASE_RATIO=0.15
-        ERASE_K_MAX=2
-        ERASE_MIN_STAGE=0
-        ERASE_EVERY=2
         CAM_AREA_WARMUP_ITERS=100
         CAM_AREA_RAMP_ITERS=400
+        if [[ "$STRUCTURAL_PRESET" != 5 ]]; then
+            L_ERASE=0.05
+            ERASE_LOSS_MODE=target_margin
+            ERASE_MARGIN=1.0
+            ERASE_RATIO=0.15
+            ERASE_K_MAX=2
+            ERASE_MIN_STAGE=0
+            ERASE_EVERY=2
+        fi
         ;;
 esac
 
@@ -200,6 +202,14 @@ case "$STRUCTURAL_PRESET" in
         SHAPE_LOSS_MODE=multiscale_lowpass_margin
         SHAPE_MARGIN=1.0
         SHAPE_LOWPASS_SIZES="${PRESET4_LOWPASS_SIZES:-${PROFILE_LOWPASS_SIZES}}"
+        ;;
+    5)
+        SHAPE_LOSS_MODE=composition_margin
+        SHAPE_GRID_SIZE="${PRESET5_GRID_SIZE:-${PROFILE_GRID_SIZE}}"
+        SHAPE_PART_GAP=1.0
+        SHAPE_BROKEN_GAP=1.0
+        # Erasing rewards evidence in the remaining regions and conflicts with this comparison.
+        L_ERASE=0
         ;;
     *)
         echo "Unsupported STRUCTURAL_PRESET: $STRUCTURAL_PRESET." >&2
