@@ -58,6 +58,8 @@ TOTAL="${TOTAL:-640}"
 BALANCED_LABELS="${BALANCED_LABELS:-1}"
 SEED="${SEED:-0}"
 GPU="${GPU:-0}"
+BATCH_START="${BATCH_START:-}"
+BATCH_END="${BATCH_END:-}"
 
 STAGES_RES="${STAGES_RES:-${PROFILE_STAGES_RES}}"
 STAGES_ITERS="${STAGES_ITERS:-${PROFILE_STAGES_ITERS}}"
@@ -188,6 +190,11 @@ if [[ "${BALANCED_LABELS}" == "1" && "${TARGET_CLASS}" == "-1" ]]; then
     BALANCED_LABEL_ARGS+=(--balanced_labels)
 fi
 
+BATCH_RANGE_ARGS=(--batch_start "${BATCH_START:-0}")
+if [[ -n "$BATCH_END" ]]; then
+    BATCH_RANGE_ARGS+=(--batch_end "$BATCH_END")
+fi
+
 SHAPE_RAMP_ARGS=()
 if [[ "${SHAPE_RAMP_ONCE}" == "1" ]]; then
     SHAPE_RAMP_ARGS+=(--shape_ramp_once)
@@ -213,6 +220,7 @@ COMMAND=("${PYTHON_BIN}" -u "${SRC_DIR}/shapeq.py" \
     ${TEACHER_ARGS[@]+"${TEACHER_ARGS[@]}"} \
     --target_class "${TARGET_CLASS}" \
     ${BALANCED_LABEL_ARGS[@]+"${BALANCED_LABEL_ARGS[@]}"} \
+    "${BATCH_RANGE_ARGS[@]}" \
     --batch_size "${BATCH}" --total_images "${TOTAL}" \
     --seed "${SEED}" --lr "${LR}" \
     --bn_patience "${BN_PATIENCE}" \
