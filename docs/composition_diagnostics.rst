@@ -43,3 +43,38 @@ Read the results
 
 Use the PNG previews to check which regions contributed to the measured gaps.
 The summary shows how hard the views are for this teacher and input set.
+
+Compare preset 5 with its no-shape control
+------------------------------------------
+
+Preset 5 of the :doc:`generation_launcher` asks for a margin gap of at least
+``1.0`` between the whole image and each of two views. One keeps only the
+strongest CAM cell. The other shuffles or rotates patches locally, alternating
+the transform each iteration. Set ``PRESET5_GRID_SIZE`` to change the grid
+size from its default of ``6`` for ImageNet or ``4`` for CIFAR10 and CIFAR100.
+
+Generate two images with the same teacher, seed, class, and stage budget.
+Both runs have CAM erasing disabled. ``NO_SHAPE_CONTROL=1`` also removes the
+composition objective, giving a baseline for the margin comparison.
+
+.. code-block:: bash
+
+   export DATASET=imagenet MODEL=resnet18 GPU=-1 TARGET_CLASS=281
+   export BATCH=1 TOTAL=1 SEED=0 STAGES_ITERS=80,120,180 STRUCTURAL_PRESET=5
+   launcher=src/scripts/adaptive_erase/run_adaptive_gen.sh
+
+   for control in 0 1; do
+       run_dir="outputs/shapeq/composition_$control"
+       NO_SHAPE_CONTROL="$control" OUT="$run_dir" bash "$launcher"
+       python src/diagnose_composition_views.py \
+         --input_dir "$run_dir/final" --model_name resnet18 --device cpu \
+         --max_images 1 --part_blocks 2 --broken_blocks 3 --broken_trials 1 \
+         --output_dir "$run_dir/diagnostics"
+   done
+
+Compare ``mean_gap`` for the same view type and block size in both
+``summary.tsv`` files. During generation, ``shape_part_gap`` and
+``shape_broken_gap`` record the margin gaps for the online views in the
+loss history when ``shape_active`` is positive. The ``shape_part_iter*.png``
+and ``shape_broken_iter*.png`` previews show those views when they are
+available at a visualization step.
