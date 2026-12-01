@@ -211,6 +211,28 @@ case "$STRUCTURAL_PRESET" in
         # Erasing rewards evidence in the remaining regions and conflicts with this comparison.
         L_ERASE=0
         ;;
+    6)
+        # Grow the CAM area after seeding and release both constraints on refinement.
+        L_EDGE=0
+        SOFT_CAM_EDGE=0
+        L_SHAPE=0
+        L_ERASE=0
+        L_CAM=0
+        L_CAM_AREA=0.5
+        L_CAM_COMPACT=0.1
+        CAM_AREA_MIN_STAGE=1
+        CAM_AREA_WARMUP_ITERS=100
+        CAM_AREA_START_MIN=0.10
+        CAM_AREA_START_MAX=0.15
+        CAM_AREA_RAMP_ITERS=0
+        CAM_AREA_TARGET_RAMP_ITERS=1500
+        CAM_PHASE_AUTO_STOP=1
+        CAM_PHASE_STOP_MIN_STAGE=-1
+        CAM_PHASE_LCC_RATIO=0.80
+        STAGE3_PEAK_METRICS=1
+        STAGE3_RESIDUAL_METRICS=1
+        USE_CAM_ANCHOR_GRID=0
+        ;;
     *)
         echo "Unsupported STRUCTURAL_PRESET: $STRUCTURAL_PRESET." >&2
         exit 2
