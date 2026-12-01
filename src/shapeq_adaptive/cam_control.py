@@ -24,6 +24,9 @@ class CamControlMixin:
             ('features.stage4', 'features.stage3'),
             ('layer4', 'layer3'),
         )
+        if self.args.dataset in ('cifar10', 'cifar100'):
+            # CIFAR ResNet-20 uses three stages before the classifier.
+            layer_pairs += (('features.stage3', 'features.stage2'),)
         selected_pair = next(
             (pair for pair in layer_pairs
              if pair[0] in modules and pair[1] in modules),

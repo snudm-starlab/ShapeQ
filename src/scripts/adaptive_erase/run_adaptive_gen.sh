@@ -20,8 +20,12 @@ case "${DATASET}" in
         PROFILE_BILATERAL_SIGMA_SPACE="75.0"
         PROFILE_EDGE_ENTROPY="8.7"
         ;;
-    cifar100)
-        PROFILE_MODEL="resnet34_cifar100"
+    cifar10|cifar100)
+        if [[ "$DATASET" == cifar10 ]]; then
+            PROFILE_MODEL="resnet20_cifar10"
+        else
+            PROFILE_MODEL="resnet34_cifar100"
+        fi
         PROFILE_STAGES_RES="12,20,32"
         PROFILE_STAGES_ITERS="1500,1500,2500"
         PROFILE_LR="0.01"
@@ -35,7 +39,7 @@ case "${DATASET}" in
         PROFILE_EDGE_ENTROPY="6.0"
         ;;
     *)
-        echo "DATASET must be imagenet or cifar100." >&2
+        echo "DATASET must be imagenet, cifar10, or cifar100." >&2
         exit 2
         ;;
 esac
