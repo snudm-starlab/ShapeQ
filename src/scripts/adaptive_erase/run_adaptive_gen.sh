@@ -60,6 +60,8 @@ SEED="${SEED:-0}"
 GPU="${GPU:-0}"
 BATCH_START="${BATCH_START:-}"
 BATCH_END="${BATCH_END:-}"
+SHARD_ID="${SHARD_ID:-}"
+NUM_SHARDS="${NUM_SHARDS:-}"
 
 STAGES_RES="${STAGES_RES:-${PROFILE_STAGES_RES}}"
 STAGES_ITERS="${STAGES_ITERS:-${PROFILE_STAGES_ITERS}}"
@@ -156,9 +158,42 @@ ERASE_START_CONF="${ERASE_START_CONF:-0.3}"
 ERASE_MIN_STAGE="${ERASE_MIN_STAGE:-1}"
 ERASE_EVERY="${ERASE_EVERY:-1}"
 
+SHARD_SUFFIX=""
+if [[ -n "$SHARD_ID" || -n "$NUM_SHARDS" ]]; then
+    if [[ ! "$SHARD_ID" =~ ^(0|[1-9][0-9]*)$ || ! "$NUM_SHARDS" =~ ^[1-9][0-9]*$ ]]; then
+        echo "Set SHARD_ID to a non-negative integer and NUM_SHARDS to a positive integer." >&2
+        exit 2
+    fi
+    if [[ -n "$BATCH_START" || -n "$BATCH_END" ]]; then
+        echo "Use SHARD_ID and NUM_SHARDS or BATCH_START and BATCH_END." >&2
+        exit 2
+    fi
+    if [[ ! "$BATCH" =~ ^[1-9][0-9]*$ || ! "$TOTAL" =~ ^[1-9][0-9]*$ \
+        || "$BATCH" != "$((BATCH))" || "$TOTAL" != "$((TOTAL))" ]]; then
+        echo "BATCH and TOTAL must be positive integers within the shell's integer range." >&2
+        exit 2
+    fi
+    num_batches=$(((TOTAL - 1) / BATCH + 1))
+    if [[ "$SHARD_ID" != "$((SHARD_ID))" || "$NUM_SHARDS" != "$((NUM_SHARDS))" ]] \
+        || ((SHARD_ID >= NUM_SHARDS || NUM_SHARDS > num_batches)); then
+        echo "Shards must satisfy 0 <= SHARD_ID < NUM_SHARDS <= $num_batches (total batches)." >&2
+        exit 2
+    fi
+
+    # Give one extra batch to each of the first remainder shards.
+    per_shard=$((num_batches / NUM_SHARDS))
+    remainder=$((num_batches % NUM_SHARDS))
+    extra_before=$SHARD_ID
+    if ((SHARD_ID > remainder)); then
+        extra_before=$remainder
+    fi
+    BATCH_START=$((SHARD_ID * per_shard + extra_before))
+    BATCH_END=$((BATCH_START + per_shard + (SHARD_ID < remainder)))
+    SHARD_SUFFIX="_shard${SHARD_ID}of${NUM_SHARDS}"
+fi
 
 # Use the caller's working directory for relative outputs and checkpoints.
-OUT="${OUT:-./outputs/adaptive_erase/${MODEL}_cls${TARGET_CLASS}_seed${SEED}}"
+OUT="${OUT:-./outputs/adaptive_erase/${MODEL}_cls${TARGET_CLASS}_seed${SEED}${SHARD_SUFFIX}}"
 
 CAM_ANCHOR_ARGS=()
 if [[ "${USE_CAM_ANCHOR_GRID}" == "1" ]]; then
