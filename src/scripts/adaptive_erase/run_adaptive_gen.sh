@@ -286,5 +286,19 @@ COMMAND=("${PYTHON_BIN}" -u "${SRC_DIR}/shapeq.py" \
     --save_cam_vis \
     --output_dir "${OUT}")
 
+case "${DRY_RUN:-0}" in
+    1)
+        printf 'CUDA_VISIBLE_DEVICES=%q' "$GPU"
+        printf ' %q' "${COMMAND[@]}"
+        printf '\n'
+        exit 0
+        ;;
+    0) ;;
+    *)
+        echo 'DRY_RUN must be 0 or 1.' >&2
+        exit 2
+        ;;
+esac
+
 printf 'Generating %s images with %s (%s) into %s\n' "$TOTAL" "$MODEL" "$DATASET" "$OUT"
 CUDA_VISIBLE_DEVICES="$GPU" "${COMMAND[@]}"
