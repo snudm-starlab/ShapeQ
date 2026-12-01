@@ -361,6 +361,8 @@ COMMAND=("${PYTHON_BIN}" -u "${SRC_DIR}/shapeq.py" \
 
 case "${DRY_RUN:-0}" in
     1)
+        # Quote non-ASCII path bytes consistently on older Bash versions.
+        export LC_ALL=C
         printf 'CUDA_VISIBLE_DEVICES=%q' "$GPU"
         printf ' %q' "${COMMAND[@]}"
         printf '\n'
