@@ -53,6 +53,43 @@ erasing and save erased CAM previews. See :doc:`cam_erasing` for how erasing
 is applied. Enable ``STAGE3_RESIDUAL_METRICS=1`` to record
 :doc:`residual_diagnostics`.
 
+Structural presets
+------------------
+
+Set ``STRUCTURAL_PRESET`` to select a recipe. A preset applies its objective
+and schedule settings after the general environment overrides. Use
+``DRY_RUN=1`` to inspect the resulting arguments before launching a run.
+
+.. list-table::
+   :header-rows: 1
+
+   * - Preset
+     - Main objective
+     - CAM erasing
+   * - ``0`` (default)
+     - Use the launcher settings directly.
+     - Controlled by ``L_ERASE``
+   * - ``1``
+     - Reduce the target margin after shuffling patches across the image.
+     - Enabled
+   * - ``2``
+     - Reduce the target margin after shuffling CAM-selected patches.
+     - Enabled
+   * - ``4``
+     - Preserve the target margin across rotating low-pass sizes.
+     - Enabled
+   * - ``5``
+     - Enforce margin gaps between the whole image and partial or disrupted views.
+     - Disabled
+   * - ``6``
+     - Schedule CAM seeding, growth, and refinement.
+     - Disabled
+
+For presets 1, 2, 4, and 5, set ``NO_SHAPE_CONTROL=1`` to compare against the
+same recipe with the shape loss disabled. With a nonzero preset the default
+output path includes ``_presetN`` before any control and shard suffixes. If
+you supply ``OUT``, give each comparison run a different path.
+
 Split a run into shards
 -----------------------
 
