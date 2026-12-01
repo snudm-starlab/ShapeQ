@@ -33,3 +33,33 @@ Total variation, latent regularization, class activation map (CAM), and edge
 losses provide additional constraints. Enable the optional shape loss with
 ``--use_shape_shuffle`` to use teacher predictions on spatially perturbed
 views during optimization. See :doc:`cli` for the main controls.
+
+Multiscale low-pass objective
+-----------------------------
+
+Preset 4 of the :doc:`generation_launcher` trains on a low-pass view for
+samples that meet the target-confidence threshold. It downsamples the image
+by area averaging and upsamples it to the teacher input size. The objective
+penalizes a target logit margin below ``1.0`` on this view. One size is used
+per eligible iteration, selected by the stage iteration index modulo the
+number of sizes.
+
+The default sizes are ``28,40,56`` for ImageNet and ``8,12,16`` for CIFAR10
+and CIFAR100. Set ``PRESET4_LOWPASS_SIZES`` to a comma-separated list of sizes
+between 1 and the teacher input width. Here is a short CIFAR10 run and its
+matched no-shape control.
+
+.. code-block:: bash
+
+   export DATASET=cifar10 GPU=-1 TARGET_CLASS=7 BATCH=1 TOTAL=1 SEED=0
+   export STAGES_ITERS=5,8,12 STRUCTURAL_PRESET=4
+   launcher=src/scripts/adaptive_erase/run_adaptive_gen.sh
+
+   OUT=outputs/shapeq/lowpass bash "$launcher"
+   NO_SHAPE_CONTROL=1 OUT=outputs/shapeq/lowpass_control bash "$launcher"
+
+Check ``shape_lowpass_size`` and ``shape_margin`` in the loss history after
+``shape_active`` becomes positive. The stage's ``cam/`` directory may contain
+``shape_lowpass_iter*.png`` previews at visualization steps where the view was
+used. Use :doc:`frequency_analysis` to compare the spectra of the final
+images from longer runs with the same settings.
