@@ -85,6 +85,9 @@ the same recipe with the shape loss disabled. The default output path adds
 any shard suffix. If you supply ``OUT``, give each comparison run a different
 path.
 
+The :ref:`foreground-shuffle-comparison` shows a complete preset 2 example
+and explains how to read its sample-level outputs and loss history.
+
 See :doc:`preset_mix` for launchers that run several ImageNet presets with a
 shared sample count, batch size, and seed.
 

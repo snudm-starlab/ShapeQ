@@ -12,8 +12,10 @@ The generator supports shape losses and class activation map (CAM) erasing
 for controlled experiments. It saves synthetic PNGs, CAM previews, and
 iteration-level loss histories so you can inspect each run.
 
-Follow the :doc:`quickstart` to generate and inspect your first samples. Use
-the :doc:`generation_launcher` to select a preset or split a larger run.
+Follow the :doc:`quickstart` to generate and inspect your first samples.
+Then run the :ref:`foreground-shuffle-comparison` to compare two matched
+generation runs. Use the :doc:`generation_launcher` to select a preset or
+split a larger run.
 
 .. toctree::
    :maxdepth: 1

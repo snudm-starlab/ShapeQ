@@ -32,3 +32,6 @@ Open ``outputs/shapeq/quickstart`` and look for:
   activation map overlaid on the generated images.
 * ``loss_history_batch0000.txt``, a tab-separated history of the optimization
   steps.
+
+Continue with the :ref:`foreground-shuffle-comparison` to generate a matched
+pair and read the shape metrics alongside the images.
