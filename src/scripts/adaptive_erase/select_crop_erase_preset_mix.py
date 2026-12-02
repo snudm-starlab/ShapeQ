@@ -355,16 +355,30 @@ def validate_selection(samples: Sequence[SelectedSample]) -> dict:
                     f"{source} preset{preset}: expected {expected}, got {actual}"
                 )
 
-    preset_class_counts = count_by(samples, ("preset", "class_id"))
+    base_samples = [sample for sample in samples if sample.selection == "base"]
+    base_class_counts = count_by(base_samples, ("preset", "class_id"))
+    base_erase = [sample for sample in base_samples if sample.source == "erase"]
+    base_erase_by_preset = Counter(sample.preset for sample in base_erase)
     for preset in PRESETS:
-        missing = [
+        invalid_base_classes = [
             class_id for class_id in range(NUM_CLASSES)
-            if preset_class_counts[(preset, class_id)] == 0
+            if base_class_counts[(preset, class_id)] != 1
         ]
-        if missing:
+        if invalid_base_classes:
             errors.append(
-                f"preset{preset} is missing classes (first: {missing[:10]})"
+                f"preset{preset}: expected one base image per class "
+                f"(first invalid classes: {invalid_base_classes[:10]})"
             )
+        if base_erase_by_preset[preset] != ERASE_BASE_PER_PRESET:
+            errors.append(
+                f"preset{preset}: expected {ERASE_BASE_PER_PRESET} base erase images, "
+                f"got {base_erase_by_preset[preset]}"
+            )
+
+    erase_class_counts = Counter(sample.class_id for sample in base_erase)
+    erase_histogram = Counter(erase_class_counts.values())
+    if erase_histogram != Counter({1: 750, 2: 250}):
+        errors.append(f"invalid base erase class-count histogram: {dict(erase_histogram)}")
 
     class_counts = Counter(sample.class_id for sample in samples)
     histogram = Counter(class_counts.values())
@@ -409,6 +423,10 @@ def validate_selection(samples: Sequence[SelectedSample]) -> dict:
         "class_count_histogram": {
             str(count): classes for count, classes in sorted(histogram.items())
         },
+        "base_erase_class_histogram": {
+            str(count): classes for count, classes in sorted(erase_histogram.items())
+        },
+        "extra_class_count": len(extra_counts),
         "missing_classes": sum(
             class_counts[class_id] == 0 for class_id in range(NUM_CLASSES)
         ),
@@ -539,6 +557,8 @@ def print_summary(summary: Mapping[str, object]) -> None:
         f"histogram={summary['class_count_histogram']}, "
         f"missing={summary['missing_classes']}"
     )
+    print(f"  base erase class-count histogram: {summary['base_erase_class_histogram']}")
+    print(f"  classes receiving one extra image: {summary['extra_class_count']}")
 
 
 def main() -> int:
