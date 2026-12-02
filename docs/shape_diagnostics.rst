@@ -32,35 +32,42 @@ Read the outputs
 Use :doc:`composition_diagnostics` to measure how specific masked, cropped,
 or locally disrupted views change the whole-image margin.
 
-Compare whole-image and foreground shuffling
---------------------------------------------
+.. _compare-whole-image-and-foreground-shuffling:
+.. _foreground-shuffle-comparison:
 
-Presets 1 and 2 of the :doc:`generation_launcher` use different perturbations.
-Preset 1 shuffles patches across the whole image. Its objective asks for the
-target logit to be at least ``0.5`` below the strongest competing logit in
-the shuffled view. Preset 2 ranks patches by clean CAM mass and shuffles
-three to eight selected patches. It asks for a target-margin drop of at
-least ``1.0`` relative to the clean view. ``PRESET2_PATCH`` overrides the
-patch width, which must divide the teacher's input size.
+Compare foreground shuffling with its control
+---------------------------------------------
 
-Run a short CIFAR10 comparison with the same teacher, seed, and target class.
-The third run disables the shape loss in preset 2 and keeps its CAM erasing
-objective active.
+Preset 2 of the :doc:`generation_launcher` ranks patches by CAM mass on the
+clean image and shuffles three to eight selected patches. It asks for a
+target-margin drop of at least ``1.0`` relative to the clean view.
+``PRESET2_PATCH`` overrides the patch width, which must divide the teacher's
+input size.
+
+From the repository root, activate the environment from :doc:`installation`
+and run this short CIFAR10 comparison in Bash. Both runs use the same
+teacher, seed, target class, stage budget, and CAM erasing settings.
+``NO_SHAPE_CONTROL=1`` disables the shape loss in the second run.
 
 .. code-block:: bash
 
-   export DATASET=cifar10 GPU=-1 TARGET_CLASS=7 BATCH=1 TOTAL=1 SEED=0
-   export STAGES_ITERS=5,8,12
    launcher=src/scripts/adaptive_erase/run_adaptive_gen.sh
+   common=(
+     DATASET=cifar10 GPU=-1 TARGET_CLASS=7 BATCH=1 TOTAL=1 SEED=0
+     STAGES_ITERS=5,8,12 STRUCTURAL_PRESET=2
+   )
 
-   STRUCTURAL_PRESET=1 OUT=outputs/shapeq/whole_shuffle bash "$launcher"
-   STRUCTURAL_PRESET=2 OUT=outputs/shapeq/foreground_shuffle bash "$launcher"
-   STRUCTURAL_PRESET=2 NO_SHAPE_CONTROL=1 OUT=outputs/shapeq/foreground_control \
-     bash "$launcher"
+   env "${common[@]}" NO_SHAPE_CONTROL=0 \
+     OUT=outputs/shapeq/foreground_shuffle bash "$launcher"
+   env "${common[@]}" NO_SHAPE_CONTROL=1 \
+     OUT=outputs/shapeq/foreground_control bash "$launcher"
 
 In ``loss_history_batch0000.txt``, ``shape_active`` counts samples used in
-the shape loss. Compare ``shape_satisfied_ratio`` on rows with active
-samples. ``shape_margin`` records the shuffled margin for preset 1 and the
-clean-to-shuffled margin drop for preset 2. For preset 2, open the
-``shape_foreground_iter*.png`` mask and corresponding ``shape_shuffle_iter*.png``
-in the stage's ``cam/`` directory to see which patches moved.
+the shape loss. ``shape_margin`` records the clean-to-shuffled margin drop.
+Open the ``shape_foreground_iter*.png`` mask and corresponding
+``shape_shuffle_iter*.png`` in the stage's ``cam/`` directory to see which
+patches moved.
+
+Preset 1 is available for a whole-image shuffle comparison. It asks for the
+target logit to be at least ``0.5`` below the strongest competing logit in
+the shuffled view. Its ``shape_margin`` records that view's target margin.
