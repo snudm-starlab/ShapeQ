@@ -61,3 +61,37 @@ Open ``preset2_seed0/loss_history_batch0000.txt`` under each output root.
 Expect one active sample per iteration in the second run and zero in the
 first. Match the class and image index in the filenames under ``final/``
 before comparing the two outputs.
+
+Select a balanced crop and erase mix
+------------------------------------
+
+The selector takes a ``crop`` run and an ``erase`` run for each of the five
+presets. Each input must contain 1,024 individual ImageNet images covering all
+1,000 classes. Pass the run directory or its ``final/`` directory. The
+selector reads class IDs from individual image filenames and skips previews.
+
+Use the ResNet-18 launcher with different ``OUT_ROOT`` values and the same
+``GEN_SEED`` to prepare matched inputs. Set ``L_CROP_CONSISTENCY=0.05`` for
+the crop runs and ``L_CROP_CONSISTENCY=0`` for the erase runs. Each preset
+still controls its own CAM erasing objective.
+
+Once both mixes have finished generating, check the inputs and selection
+with ``--dry-run``. This example assumes both sets used generation seed 0.
+
+.. code-block:: bash
+
+   crop_root=outputs/shapeq/crop_mix
+   erase_root=outputs/shapeq/erase_mix
+   inputs=()
+   for preset in 1 2 4 5 6; do
+       inputs+=(
+         "--crop-preset${preset}-dir" "$crop_root/preset${preset}_seed0"
+         "--erase-preset${preset}-dir" "$erase_root/preset${preset}_seed0"
+       )
+   done
+   python src/scripts/adaptive_erase/select_crop_erase_preset_mix.py \
+     "${inputs[@]}" --seed 42 --output-dir outputs/shapeq/selected_mix --dry-run
+
+Omit ``--dry-run`` to create the selection in a new output directory. The
+selection seed controls which classes and images are chosen and is independent
+of the generation seed.
