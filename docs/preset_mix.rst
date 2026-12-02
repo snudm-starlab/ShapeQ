@@ -24,13 +24,40 @@ Preview the commands for a subset from the repository root.
      bash src/scripts/adaptive_erase/run_imagenet_resnet50_preset_mix.sh
 
 Omit ``DRY_RUN=1`` to start generation. Set ``PRESETS`` to a comma-separated
-list of distinct preset numbers. Set
-``IMAGES_PER_PRESET`` and ``GEN_BATCH`` to change the sample count and batch
-size. Use a sample count divisible by the batch size to keep balanced-label
-generation valid. ``GEN_SEED`` sets the same seed for every run in the mix.
+list of distinct preset numbers. ``IMAGES_PER_PRESET`` sets the sample count
+and ``GEN_BATCH`` sets the batch size. Use a sample count divisible by the
+batch size to keep balanced-label generation valid. ``GEN_SEED`` sets the
+same seed for every run in the mix.
 
 Both launchers write each run under ``OUT_ROOT/presetN_seedS/``, where ``N``
 is the preset number and ``S`` is the seed. By default their roots are
 ``outputs/adaptive_erase/resnet18_crop_preset_mix`` and
 ``outputs/adaptive_erase/resnet50_preset_mix``. Set a separate ``OUT_ROOT``
 for each variant when comparing settings at the same seed.
+
+Check crop consistency on a matched pair
+-----------------------------------------
+
+Run a short ResNet-18 comparison with the same preset, label schedule, and
+stage budget. These settings let the crop objective run on the first
+iteration of each stage for this check.
+
+.. code-block:: bash
+
+   launcher=src/scripts/adaptive_erase/run_imagenet_resnet18_crop_preset_mix.sh
+   common=(
+     PRESETS=2 GPU=-1 GEN_BATCH=1 IMAGES_PER_PRESET=1 GEN_SEED=0 STAGES_ITERS=1,1,1
+     CROP_CONSISTENCY_MIN_STAGE=0 CROP_CONSISTENCY_WARMUP_ITERS=0
+     CROP_CONSISTENCY_RAMP_ITERS=0 CROP_CONSISTENCY_EVERY=1 CROP_CONSISTENCY_START_CONF=0
+   )
+   env "${common[@]}" L_CROP_CONSISTENCY=0 \
+     OUT_ROOT=outputs/shapeq/crop_baseline bash "$launcher"
+   env "${common[@]}" L_CROP_CONSISTENCY=0.05 \
+     OUT_ROOT=outputs/shapeq/crop_enabled bash "$launcher"
+
+Open ``preset2_seed0/loss_history_batch0000.txt`` under each output root.
+``crop_consistency_weight`` records the scheduled weight and
+``crop_consistency_active`` counts samples used by the crop objective.
+Expect one active sample per iteration in the second run and zero in the
+first. Match the class and image index in the filenames under ``final/``
+before comparing the two outputs.
