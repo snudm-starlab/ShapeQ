@@ -62,11 +62,26 @@ teacher, seed, target class, stage budget, and CAM erasing settings.
    env "${common[@]}" NO_SHAPE_CONTROL=1 \
      OUT=outputs/shapeq/foreground_control bash "$launcher"
 
-In ``loss_history_batch0000.txt``, ``shape_active`` counts samples used in
-the shape loss. ``shape_margin`` records the clean-to-shuffled margin drop.
-Open the ``shape_foreground_iter*.png`` mask and corresponding
-``shape_shuffle_iter*.png`` in the stage's ``cam/`` directory to see which
-patches moved.
+Read the foreground shuffle results
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Both ``final/`` directories contain ``synthetic_class0007_img000000.png``.
+Use this matching class and image index to place the two outputs side by
+side. In ``foreground_shuffle/stage2_32x32/cam/``, open a
+``shape_foreground_iter*.png`` mask alongside the ``shape_shuffle_iter*.png``
+preview with the same iteration suffix to see which patches moved.
+
+Open ``loss_history_batch0000.txt`` in each run. The control has
+``shape_active=0`` throughout. In the shape run, use rows with
+``shape_active > 0`` for the margin measurement. These rows include samples
+that passed the target-confidence checks and had a usable CAM.
+
+* ``shape_margin`` is the average clean target margin minus the shuffled
+  target margin. The target margin is the target logit minus the strongest
+  competing logit. A positive drop means shuffling reduced the margin.
+* ``shape_satisfied_ratio`` is the fraction of active samples with a drop
+  of at least ``1.0``. With a batch of one, expect ``1`` when the sample
+  meets that threshold and ``0`` otherwise.
 
 Preset 1 is available for a whole-image shuffle comparison. It asks for the
 target logit to be at least ``0.5`` below the strongest competing logit in
