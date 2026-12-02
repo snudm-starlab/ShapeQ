@@ -95,3 +95,26 @@ with ``--dry-run``. This example assumes both sets used generation seed 0.
 Omit ``--dry-run`` to create the selection in a new output directory. The
 selection seed controls which classes and images are chosen and is independent
 of the generation seed.
+
+Inspect the selected mix
+------------------------
+
+The output contains three items.
+
+* ``images/`` holds the 5,120 selected files. Output names include the
+  source, preset, and original class label. The default mode copies each
+  image. Choose ``--materialize symlink`` or ``--materialize hardlink``
+  to link to its source. Hard links require source and output files on the
+  same filesystem.
+* ``manifest.csv`` lists each image's source path, output name, class,
+  preset, and whether it is a base image or one of the extras. Re-running
+  with the same inputs and selection seed gives the same manifest.
+* ``summary.json`` records the seed, input directories, and class counts.
+  Check that every preset has 768 crop and 256 erase images and that
+  ``class_count_histogram`` reports 880 classes with five images and
+  120 with six.
+
+``base_erase_class_histogram`` checks the distribution before the extras.
+Across the five presets, 750 classes use an erase image once and 250 use
+one twice. ``extra_class_count`` is 120 because each extra goes to a
+different class.
