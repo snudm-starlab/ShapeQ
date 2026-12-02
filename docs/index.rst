@@ -34,6 +34,7 @@ the :doc:`generation_launcher` to select a preset or split a larger run.
    :caption: Experiments & Diagnostics
 
    generation_launcher
+   preset_mix
    reproducibility
    cascade_quickstart
    composition_diagnostics

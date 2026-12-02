@@ -53,6 +53,8 @@ erasing and save erased CAM previews. See :doc:`cam_erasing` for how erasing
 is applied. Enable ``STAGE3_RESIDUAL_METRICS=1`` to record
 :doc:`residual_diagnostics`.
 
+.. _structural-presets:
+
 Structural presets
 ------------------
 
@@ -89,6 +91,9 @@ For presets 1, 2, 4, and 5, set ``NO_SHAPE_CONTROL=1`` to compare against the
 same recipe with the shape loss disabled. With a nonzero preset the default
 output path includes ``_presetN`` before any control and shard suffixes. If
 you supply ``OUT``, give each comparison run a different path.
+
+See :doc:`preset_mix` for launchers that run several ImageNet presets with a
+shared sample count, batch size, and seed.
 
 Split a run into shards
 -----------------------
