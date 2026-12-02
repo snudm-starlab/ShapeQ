@@ -116,7 +116,9 @@ def input_directories(args: argparse.Namespace) -> Dict[Tuple[str, int], Path]:
     for source in SOURCES:
         for preset in PRESETS:
             value = getattr(args, f"{source}_preset{preset}_dir")
-            result[(source, preset)] = value.expanduser().resolve()
+            path = value.expanduser().resolve()
+            final_dir = path / "final"
+            result[(source, preset)] = final_dir.resolve() if final_dir.is_dir() else path
     return result
 
 
