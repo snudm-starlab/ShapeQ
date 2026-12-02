@@ -5,12 +5,13 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 COMMON_SCRIPT="${SCRIPT_DIR}/run_adaptive_gen.sh"
+source "${SCRIPT_DIR}/preset_mix_options.sh"
 PRESETS_CSV="${PRESETS:-1,2,4,5,6}"
 IMAGES_PER_PRESET="${IMAGES_PER_PRESET:-1024}"
 GEN_BATCH="${GEN_BATCH:-64}"
 GEN_SEED="${GEN_SEED:-0}"
 OUT_ROOT="${OUT_ROOT:-./outputs/adaptive_erase/resnet50_preset_mix}"
-IFS=',' read -r -a PRESET_LIST <<< "${PRESETS_CSV}"
+read_mix_presets "$PRESETS_CSV"
 
 echo "ResNet-50 frozen preset mix: presets=${PRESETS_CSV}, images/preset=${IMAGES_PER_PRESET}"
 
@@ -67,10 +68,6 @@ for preset in "${PRESET_LIST[@]}"; do
                 STAGE3_PEAK_METRICS=1 STAGE3_RESIDUAL_METRICS=1
                 USE_CAM_ANCHOR_GRID=0
             )
-            ;;
-        *)
-            echo "PRESETS must contain only 1,2,4,5,6; got '${preset}'." >&2
-            exit 2
             ;;
     esac
 

@@ -5,24 +5,17 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 COMMON_SCRIPT="${SCRIPT_DIR}/run_adaptive_gen.sh"
+source "${SCRIPT_DIR}/preset_mix_options.sh"
 PRESETS_CSV="${PRESETS:-1,2,4,5,6}"
 IMAGES_PER_PRESET="${IMAGES_PER_PRESET:-1024}"
 GEN_BATCH="${GEN_BATCH:-64}"
 GEN_SEED="${GEN_SEED:-0}"
 OUT_ROOT="${OUT_ROOT:-./outputs/adaptive_erase/resnet18_crop_preset_mix}"
-IFS=',' read -r -a PRESET_LIST <<< "${PRESETS_CSV}"
+read_mix_presets "$PRESETS_CSV"
 
 echo "ResNet-18 crop preset mix: presets=${PRESETS_CSV}, images/preset=${IMAGES_PER_PRESET}"
 
 for preset in "${PRESET_LIST[@]}"; do
-    case "${preset}" in
-        1|2|4|5|6) ;;
-        *)
-            echo "PRESETS must contain only 1,2,4,5,6; got '${preset}'." >&2
-            exit 2
-            ;;
-    esac
-
     env \
         DATASET=imagenet MODEL=resnet18 \
         TARGET_CLASS=-1 BALANCED_LABELS=1 \
