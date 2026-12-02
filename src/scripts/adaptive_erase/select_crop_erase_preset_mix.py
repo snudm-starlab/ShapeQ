@@ -33,6 +33,7 @@ import random
 import re
 import shutil
 import sys
+import tempfile
 from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -89,7 +90,7 @@ def parse_args() -> argparse.Namespace:
         "--output-dir",
         type=Path,
         required=True,
-        help="New output directory; it must not already contain files",
+        help="Path to a new output directory",
     )
     parser.add_argument(
         "--seed",
@@ -485,16 +486,15 @@ def write_output(
     seed: int,
     mode: str,
 ) -> None:
-    output_dir = output_dir.expanduser().resolve()
-    if output_dir.exists():
+    output_dir = output_dir.expanduser().absolute()
+    if output_dir.exists() or output_dir.is_symlink():
         raise FileExistsError(f"Output directory already exists: {output_dir}")
 
     output_dir.parent.mkdir(parents=True, exist_ok=True)
-    staging_dir = output_dir.parent / f".{output_dir.name}.tmp.{os.getpid()}"
-    if staging_dir.exists():
-        raise FileExistsError(f"Temporary output already exists: {staging_dir}")
-
-    try:
+    with tempfile.TemporaryDirectory(
+        prefix=f".{output_dir.name}.tmp.", dir=output_dir.parent
+    ) as temp_dir:
+        staging_dir = Path(temp_dir) / "selection"
         images_dir = staging_dir / "images"
         images_dir.mkdir(parents=True)
 
@@ -537,11 +537,9 @@ def write_output(
             json.dump(full_summary, handle, indent=2, sort_keys=True)
             handle.write("\n")
 
+        if output_dir.exists() or output_dir.is_symlink():
+            raise FileExistsError(f"Output directory already exists: {output_dir}")
         staging_dir.rename(output_dir)
-    except Exception:
-        if staging_dir.exists():
-            shutil.rmtree(staging_dir)
-        raise
 
 
 def print_summary(summary: Mapping[str, object]) -> None:
@@ -563,9 +561,9 @@ def print_summary(summary: Mapping[str, object]) -> None:
 
 def main() -> int:
     args = parse_args()
-    directories = input_directories(args)
 
     try:
+        directories = input_directories(args)
         pools = {key: scan_directory(path) for key, path in directories.items()}
         validate_inputs(directories, pools)
         samples = select_samples(pools, args.seed)
@@ -590,7 +588,7 @@ def main() -> int:
         print(f"[Done] manifest: {output_dir / 'manifest.csv'}")
         print(f"[Done] summary: {output_dir / 'summary.json'}")
         return 0
-    except (AssertionError, FileExistsError, RuntimeError, ValueError) as error:
+    except (AssertionError, OSError, RuntimeError, ValueError) as error:
         print(f"[ERROR] {error}", file=sys.stderr)
         return 2
 
