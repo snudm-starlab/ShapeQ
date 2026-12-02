@@ -9,20 +9,22 @@ import unittest
 
 
 BASH = shutil.which('bash')
-LAUNCHER = (Path(__file__).resolve().parents[1]
-            / 'src/scripts/adaptive_erase/run_adaptive_gen.sh')
+SCRIPT_DIR = Path(__file__).resolve().parents[1] / 'src/scripts/adaptive_erase'
+LAUNCHER = SCRIPT_DIR / 'run_adaptive_gen.sh'
+RESNET18_MIX = SCRIPT_DIR / 'run_imagenet_resnet18_crop_preset_mix.sh'
+RESNET50_MIX = SCRIPT_DIR / 'run_imagenet_resnet50_preset_mix.sh'
 
 
 @unittest.skipUnless(BASH, 'Bash is required for launcher tests')
 class GenerationLauncherTest(unittest.TestCase):
-    def preview(self, **settings):
+    def preview(self, launcher=LAUNCHER, **settings):
         env = {
             'PATH': os.environ.get('PATH', os.defpath),
             'DRY_RUN': '1',
             'PYTHON_BIN': 'preview-only',
             **settings,
         }
-        return subprocess.run([BASH, str(LAUNCHER)], env=env, text=True,
+        return subprocess.run([BASH, str(launcher)], env=env, text=True,
                               capture_output=True)
 
     def command(self, **settings):
@@ -91,3 +93,51 @@ class GenerationLauncherTest(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertEqual(result.stdout, '')
         self.assertIn('STRUCTURAL_PRESET', result.stderr)
+
+    def mix_commands(self, launcher, **settings):
+        result = self.preview(launcher, **settings)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return [shlex.split(line) for line in result.stdout.splitlines()
+                if line.startswith('CUDA_VISIBLE_DEVICES=')]
+
+    def test_resnet18_mix_passes_crop_settings_and_preserves_selection_order(self):
+        commands = self.mix_commands(
+            RESNET18_MIX, PRESETS='6,2', GEN_SEED='17',
+            GEN_BATCH='4', IMAGES_PER_PRESET='8', OUT_ROOT='outputs/matched runs',
+            L_CROP_CONSISTENCY='0.07')
+        self.assertEqual(len(commands), 2)
+        for preset, command in zip((6, 2), commands):
+            with self.subTest(preset=preset):
+                for option, expected in (
+                    ('--model_name', 'resnet18'), ('--lambda_crop_consistency', '0.07'),
+                    ('--batch_size', '4'), ('--total_images', '8'), ('--seed', '17'),
+                    ('--output_dir', f'outputs/matched runs/preset{preset}_seed17'),
+                ):
+                    self.assertEqual(command[command.index(option) + 1], expected)
+                self.assertIn('--balanced_labels', command)
+                self.assertEqual('--cam_phase_auto_stop' in command, preset == 6)
+
+    def test_resnet50_mix_keeps_its_own_schedule_and_objectives(self):
+        commands = self.mix_commands(
+            RESNET50_MIX, PRESETS='2,5,6', L_CROP_CONSISTENCY='0.9',
+            STRUCTURAL_PRESET='1', STAGES_ITERS='1,1,1', PRESET2_PATCH='28')
+        self.assertEqual(len(commands), 3)
+        for command, mode in zip(commands, ('cam_relative_margin', 'composition_margin', 'legacy')):
+            with self.subTest(mode=mode):
+                for option, expected in (
+                    ('--model_name', 'resnet50'), ('--lambda_crop_consistency', '0'),
+                    ('--iters_per_stage', '2500,2500,3500'), ('--shape_loss_mode', mode),
+                ):
+                    self.assertEqual(command[command.index(option) + 1], expected)
+                self.assertEqual('--use_cam_erasing' in command, mode == 'cam_relative_margin')
+                self.assertEqual('--use_stage3_residual_metrics' in command, mode == 'legacy')
+        self.assertEqual(commands[0][commands[0].index('--patch_size') + 1], '56')
+
+    def test_invalid_mix_list_fails_before_any_command(self):
+        for launcher in (RESNET18_MIX, RESNET50_MIX):
+            for presets in ('1,3', '1,', '1,,2', '2,6,2'):
+                with self.subTest(launcher=launcher.name, presets=presets):
+                    result = self.preview(launcher, PRESETS=presets)
+                    self.assertEqual(result.returncode, 2)
+                    self.assertEqual(result.stdout, '')
+                    self.assertIn('PRESETS', result.stderr)
