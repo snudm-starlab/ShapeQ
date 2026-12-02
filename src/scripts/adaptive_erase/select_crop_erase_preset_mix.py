@@ -139,7 +139,7 @@ def scan_directory(path: Path) -> Dict[int, List[Path]]:
             continue
         class_id = parse_class_id(candidate)
         if class_id is not None:
-            by_class[class_id].append(candidate.resolve())
+            by_class[class_id].append(candidate)
     return dict(by_class)
 
 
@@ -192,12 +192,17 @@ def validate_inputs(
             )
         all_files.extend(path for paths in by_class.values() for path in paths)
 
-    duplicate_files = [
-        str(path) for path, count in Counter(all_files).items() if count > 1
-    ]
+    seen_files: set[tuple[int, int]] = set()
+    duplicate_files: List[str] = []
+    for path in all_files:
+        info = path.stat()
+        identity = (info.st_dev, info.st_ino)
+        if identity in seen_files:
+            duplicate_files.append(str(path))
+        seen_files.add(identity)
     if duplicate_files:
         errors.append(
-            "Some image paths occur in multiple inputs (first: "
+            "The same image file was supplied more than once (first: "
             + ", ".join(duplicate_files[:5])
             + ")"
         )
@@ -449,7 +454,7 @@ def materialize_file(source: Path, destination: Path, mode: str) -> None:
     elif mode == "symlink":
         destination.symlink_to(source.resolve())
     elif mode == "hardlink":
-        os.link(source, destination)
+        os.link(source.resolve(), destination)
     else:
         raise AssertionError(f"Unknown materialization mode: {mode}")
 
