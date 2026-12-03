@@ -8,9 +8,9 @@ applies the selected dataset's RGB normalization.
 Create an export
 ----------------
 
-Follow the :doc:`quickstart` with ``--total_images 4`` to generate enough
-images for the default four shards. After generation, run this command from
-the repository root with your ShapeQ environment active.
+The :doc:`quickstart` produces four images, enough for one image per default
+shard. Use its output directly. Run this command from the repository root
+with your ShapeQ environment active.
 
 .. code-block:: bash
 
