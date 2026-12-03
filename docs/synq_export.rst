@@ -29,3 +29,30 @@ Choose a new ``--output_dir``. If any sample fails to decode or an input has
 an invalid class or size, the exporter stops before publishing the shard set.
 Use ``--size`` to resize varying inputs to a common size. Otherwise, all images
 must already have the same height and width.
+
+Shard format and SynQ configuration
+-----------------------------------
+
+Each shard number has an image file and a matching label file.
+
+* ``shapeq_imagenet_data_shard1.pickle`` contains a list holding a NumPy
+  ``float32`` array of shape ``(N, 3, H, W)`` in RGB channel order. The
+  exporter scales pixels to ``[0, 1]`` and applies ``(pixel - mean) / std``
+  per channel.
+* ``shapeq_imagenet_label_shard1.pickle`` contains a list holding a NumPy
+  ``int64`` array of shape ``(N,)``. The two arrays use the same sample order.
+
+SynQ appends shard numbers 1 through 4 and ``.pickle`` to the paths in its
+HOCON configuration. Keep the export's default ``--shards 4`` for this
+loader. Set the two fields to the corresponding absolute filename prefixes.
+
+.. code-block:: text
+
+   generateDataPath = "/absolute/path/to/synq_pickles/shapeq_imagenet_data_shard"
+   generateLabelPath = "/absolute/path/to/synq_pickles/shapeq_imagenet_label_shard"
+
+The exporter shuffles with ``--seed 42`` by default before splitting samples
+into shards of nearly equal length. Set ``--no_shuffle`` to keep input
+directory order and sorted filenames within each input. Use ``--mean`` and
+``--std`` if the downstream teacher expects different normalization. Each
+override takes three values in RGB order.
