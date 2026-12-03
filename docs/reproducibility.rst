@@ -45,20 +45,15 @@ end of stage 0 and load it in each comparison run. The checkpoint contains the
 labels and the latent after its transition to stage 1. ShapeQ creates a new
 optimizer for stage 1 and initializes the random streams from the run seed.
 
-Add ``--save_stage0_state`` to the :doc:`quickstart` command and update its
-``--output_dir`` to save the reference images to a dedicated directory.
+The :doc:`cascade_quickstart` saves a checkpoint and starts two runs from
+it. Use ``--save_stage0_state`` in the first run and ``--load_stage0_state``
+in both comparison runs. Pass the same base checkpoint path to all three
+commands. ShapeQ appends the global batch index, so a base path ending in
+``stage0.pt`` produces ``stage0_batch0.pt`` for batch 0.
 
-.. code-block:: shell
-
-   --save_stage0_state outputs/shapeq/shared/stage0.pt \
-   --output_dir outputs/shapeq/reference_full
-
-In both comparison runs, use the same seed, teacher, batch size, and stage
-schedule as the checkpoint run. Replace the save option with
-``--load_stage0_state outputs/shapeq/shared/stage0.pt`` and give each run a
-distinct ``--output_dir``. Pass the base checkpoint path in both commands.
-ShapeQ appends the global batch index to the filename, such as
-``stage0_batch0.pt`` for batch 0.
+Keep the teacher weights, seed, batch size, and stage schedule the same.
+Give each run a distinct ``--output_dir`` so its logs and previews stay
+together.
 
 Compare two runs that both load the checkpoint. Loading restarts the seeded
 random streams at the start of the resumed run, so its later-stage jitter
