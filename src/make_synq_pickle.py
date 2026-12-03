@@ -38,8 +38,9 @@ def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(
         description="Build SynQ-style normalized float32 pickles from ShapeQ PNGs",
     )
-    p.add_argument("--image_root", type=str, required=True,
-                   help="Directory of PNGs (flat ShapeQ output OR class subdirs)")
+    p.add_argument("--image_root", type=Path, action="append", required=True,
+                   help="Image directory (flat ShapeQ output or class subdirs). "
+                        "Repeat to export from multiple directories.")
     p.add_argument("--output_dir", type=str, required=True,
                    help="Where to write pickle shards")
     p.add_argument("--prefix", type=str, required=True,
@@ -167,9 +168,10 @@ def write_array(path: Path, array: np.ndarray) -> None:
 def main() -> None:
     args = parse_args()
 
-    image_root = Path(args.image_root).expanduser().resolve()
+    roots = [root.expanduser().resolve() for root in args.image_root]
+    if len(set(roots)) != len(roots):
+        raise ValueError("Each --image_root must be a different directory.")
     out_dir = Path(args.output_dir).expanduser().resolve()
-    out_dir.mkdir(parents=True, exist_ok=True)
 
     default_mean, default_std = DATASET_STATS[args.dataset]
     mean = np.array(args.mean if args.mean is not None else default_mean,
@@ -180,8 +182,18 @@ def main() -> None:
     print(f"[Info] dataset={args.dataset}  mean={mean.flatten().tolist()}  "
           f"std={std.flatten().tolist()}")
 
-    samples = collect_samples(image_root)
-    print(f"[Info] found {len(samples)} images under {image_root}")
+    samples = []
+    seen_files: set[tuple[int, int]] = set()
+    for root in roots:
+        root_samples = collect_samples(root)
+        for path, _ in root_samples:
+            info = path.stat()
+            identity = (info.st_dev, info.st_ino)
+            if identity in seen_files:
+                raise ValueError(f"The same source image was supplied twice: {path}")
+            seen_files.add(identity)
+        samples.extend(root_samples)
+        print(f"[Info] found {len(root_samples)} images under {root}")
 
     if not args.no_shuffle:
         rng = np.random.default_rng(args.seed)
@@ -198,6 +210,7 @@ def main() -> None:
 
     overall_min, overall_max = float("inf"), float("-inf")
     overall_sum, overall_sqsum, overall_count = 0.0, 0.0, 0
+    out_dir.mkdir(parents=True, exist_ok=True)
 
     for shard_id, (s, e) in enumerate(shard_ranges, start=1):
         shard_samples = samples[s:e]
