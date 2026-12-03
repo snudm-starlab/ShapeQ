@@ -25,3 +25,16 @@ reuse the cached weights.
 For ``--model_name resnet34_cifar100 --dataset cifar100``, place the teacher
 checkpoint at ``checkpoints/resnet34.pth`` or specify its location with
 ``--teacher_checkpoint``.
+
+Build the documentation
+-----------------------
+
+From the repository root, use a Python 3.12 environment to install the
+documentation dependencies and build the Sphinx HTML pages.
+
+.. code-block:: shell
+
+   python -m pip install -r docs/requirements.txt
+   python -m sphinx -b html -W docs docs/_build/html
+
+Open ``docs/_build/html/index.html`` in your browser.
