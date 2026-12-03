@@ -246,56 +246,34 @@ def write_shards(args: argparse.Namespace, samples: List[Tuple[Path, int]],
                  shard_ranges: List[Tuple[int, int]], mean: np.ndarray,
                  std: np.ndarray, out_dir: Path) -> None:
     interp = get_interp(args.interp)
-    overall_min, overall_max = float("inf"), float("-inf")
-    overall_sum, overall_sqsum, overall_count = 0.0, 0.0, 0
     expected_shape = None
 
-    for shard_id, (s, e) in enumerate(shard_ranges, start=1):
-        shard_samples = samples[s:e]
-        data_list, label_list = [], []
+    for shard_id, (start, end) in enumerate(shard_ranges, start=1):
+        data = None
+        labels = np.empty(end - start, dtype=np.int64)
 
-        for img_path, label in shard_samples:
-            x = load_and_normalize(img_path, args.size, interp, mean, std)
+        for offset, (path, label) in enumerate(samples[start:end]):
+            image = load_and_normalize(path, args.size, interp, mean, std)
             if expected_shape is None:
-                expected_shape = x.shape
-            if x.shape != expected_shape:
+                expected_shape = image.shape
+            if image.shape != expected_shape:
                 raise ValueError(
-                    f"Image {img_path} has size {x.shape[2]}x{x.shape[1]}; "
+                    f"Image {path} has size {image.shape[2]}x{image.shape[1]}; "
                     f"expected {expected_shape[2]}x{expected_shape[1]}. "
                     "Set --size to resize all images."
                 )
-            data_list.append(x)
-            label_list.append(label)
-
-        data_np = np.stack(data_list, axis=0).astype(np.float32)  # (N, C, H, W)
-        label_np = np.asarray(label_list, dtype=np.int64)         # (N,)
-
-        overall_min = min(overall_min, float(data_np.min()))
-        overall_max = max(overall_max, float(data_np.max()))
-        overall_sum += float(data_np.sum())
-        overall_sqsum += float((data_np.astype(np.float64) ** 2).sum())
-        overall_count += data_np.size
+            if data is None:
+                data = np.empty((end - start, *expected_shape), dtype=np.float32)
+            data[offset] = image
+            labels[offset] = label
 
         data_path = out_dir / f"{args.prefix}_data_shard{shard_id}.pickle"
         label_path = out_dir / f"{args.prefix}_label_shard{shard_id}.pickle"
 
-        write_array(data_path, data_np)
-        write_array(label_path, label_np)
-
-        print(f"[OK] shard {shard_id}: {len(label_np)} samples  "
-              f"shape={data_np.shape}  dtype={data_np.dtype}  "
-              f"min={data_np.min():.3f}  max={data_np.max():.3f}  "
-              f"mean={data_np.mean():.3f}  std={data_np.std():.3f}")
-        print(f"      -> {data_path.name}, {label_path.name}")
-
-    if overall_count > 0:
-        global_mean = overall_sum / overall_count
-        global_var = overall_sqsum / overall_count - global_mean ** 2
-        global_std = global_var ** 0.5 if global_var > 0 else 0.0
-        print(f"\n[Summary] global  min={overall_min:.3f}  max={overall_max:.3f}  "
-              f"mean={global_mean:.3f}  std={global_std:.3f}")
-        print("[Summary] expected: mean ~ 0,  std ~ 1  "
-              "(SynQ-normalized space)")
+        write_array(data_path, data)
+        write_array(label_path, labels)
+        print(f"[OK] shard {shard_id}: {data.shape} {data.dtype} "
+              f"-> {data_path.name}, {label_path.name}")
 
 
 def main() -> int:
