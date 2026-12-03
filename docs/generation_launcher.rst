@@ -31,9 +31,7 @@ Dataset defaults
      - ``resnet34_cifar100``
      - 12, 20, 32
 
-ImageNet and CIFAR10 download weights on first use if the teacher cache is
-empty. For CIFAR100, set ``TEACHER_CHECKPOINT`` to a local checkpoint or place
-it at ``checkpoints/resnet34.pth`` in the repository.
+See :ref:`teacher-weights` for download and checkpoint setup.
 
 Common overrides
 ----------------

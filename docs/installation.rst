@@ -15,16 +15,19 @@ ShapeQ selects CUDA when PyTorch reports it is available and uses the CPU
 otherwise. For CUDA, use the `PyTorch installation selector
 <https://pytorch.org/get-started/locally/>`_ to choose wheels for your platform.
 
+.. _teacher-weights:
+
 Teacher weights
 ---------------
 
-The first run with an ImageNet teacher such as ``resnet18`` downloads its
-pretrained weights if they are missing from the model cache. Subsequent runs
-reuse the cached weights.
+ImageNet teachers such as ``resnet18`` and the CIFAR10 teacher
+``resnet20_cifar10`` download pretrained weights on first use if their model
+cache is empty. Later runs use the cached weights.
 
-For ``--model_name resnet34_cifar100 --dataset cifar100``, place the teacher
-checkpoint at ``checkpoints/resnet34.pth`` or specify its location with
-``--teacher_checkpoint``.
+For ``--model_name resnet34_cifar100 --dataset cifar100``, supply a local
+checkpoint with ``--teacher_checkpoint``. The default path is
+``checkpoints/resnet34.pth`` in the repository. The generation launcher
+accepts the same override as ``TEACHER_CHECKPOINT``.
 
 Build the documentation
 -----------------------
