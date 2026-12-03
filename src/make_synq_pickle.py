@@ -12,6 +12,7 @@ import argparse
 import os
 import pickle
 import re
+import sys
 from pathlib import Path
 from typing import List, Tuple
 
@@ -29,6 +30,7 @@ DATASET_STATS = {
     "imagenet": ([0.485, 0.456, 0.406],
                  [0.229, 0.224, 0.225]),
 }
+DATASET_CLASSES = {"cifar10": 10, "cifar100": 100, "imagenet": 1000}
 
 # ShapeQ flat naming: synthetic_class{label:04d}_img{idx:06d}.png
 _FLAT_PATTERN = re.compile(r"class[_]?(\d+)", re.IGNORECASE)
@@ -65,10 +67,18 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--std", type=float, nargs=3, default=None,
                    help="Override per-channel std (3 values, [0,1] scale)")
     p.add_argument("--seed", type=int, default=42,
-                   help="Shuffle seed (shuffle before sharding for class balance)")
+                   help="Seed for deterministic shuffling before sharding")
     p.add_argument("--no_shuffle", action="store_true",
                    help="Skip shuffling (preserve filename order)")
-    return p.parse_args()
+    args = p.parse_args()
+    if args.shards < 1:
+        p.error("--shards must be positive")
+    if args.size < 0 or args.seed < 0:
+        p.error("--size and --seed must be non-negative")
+    if (not args.prefix or Path(args.prefix).name != args.prefix
+            or "\\" in args.prefix or args.prefix in {".", ".."}):
+        p.error("--prefix must be a filename stem")
+    return args
 
 
 def get_interp(name: str) -> int:
@@ -130,19 +140,23 @@ def collect_samples(root: Path) -> List[Tuple[Path, int]]:
 def load_and_normalize(path: Path, size: int, interp: int,
                        mean: np.ndarray, std: np.ndarray) -> np.ndarray:
     """PNG -> float32 (C, H, W) in dataset-normalized space."""
-    img = Image.open(path).convert("RGB")
-    if size > 0 and (img.width != size or img.height != size):
-        img = img.resize((size, size), resample=interp)
-    arr = np.asarray(img, dtype=np.uint8)              # H, W, C  uint8 [0,255]
-    arr = arr.astype(np.float32) / 255.0               # H, W, C  float [0,1]
-    arr = (arr - mean) / std                           # broadcast over (H, W, C)
-    arr = np.transpose(arr, (2, 0, 1)).astype(np.float32)  # C, H, W
-    return arr
+    try:
+        with Image.open(path) as source:
+            image = source.convert("RGB")
+        if size > 0 and image.size != (size, size):
+            image = image.resize((size, size), resample=interp)
+        pixels = np.asarray(image, dtype=np.float32) / 255.0
+        with np.errstate(over="raise", divide="raise", invalid="raise"):
+            normalized = (pixels - mean) / std
+    except (OSError, ValueError, FloatingPointError, Image.DecompressionBombError) as exc:
+        raise ValueError(f"Cannot convert image {path}: {exc}") from exc
+    return normalized.transpose(2, 0, 1)
 
 
 def chunk_indices(n: int, k: int) -> List[Tuple[int, int]]:
     """Split n items into k contiguous balanced chunks."""
-    k = max(1, min(k, n))
+    if not 1 <= k <= n:
+        raise ValueError(f"Cannot split {n} images into {k} nonempty shards.")
     bounds = []
     start = 0
     for i in range(k):
@@ -165,9 +179,7 @@ def write_array(path: Path, array: np.ndarray) -> None:
         pickler.dump([array])
 
 
-def main() -> None:
-    args = parse_args()
-
+def export(args: argparse.Namespace) -> None:
     roots = [root.expanduser().resolve() for root in args.image_root]
     if len(set(roots)) != len(roots):
         raise ValueError("Each --image_root must be a different directory.")
@@ -178,6 +190,10 @@ def main() -> None:
                     dtype=np.float32).reshape(1, 1, 3)
     std = np.array(args.std if args.std is not None else default_std,
                    dtype=np.float32).reshape(1, 1, 3)
+    if not np.all((0 <= mean) & (mean <= 1)):
+        raise ValueError("--mean values must be between 0 and 1.")
+    if not np.all(np.isfinite(std) & (std > 0)):
+        raise ValueError("--std values must be finite and positive.")
 
     print(f"[Info] dataset={args.dataset}  mean={mean.flatten().tolist()}  "
           f"std={std.flatten().tolist()}")
@@ -186,7 +202,13 @@ def main() -> None:
     seen_files: set[tuple[int, int]] = set()
     for root in roots:
         root_samples = collect_samples(root)
-        for path, _ in root_samples:
+        for path, label in root_samples:
+            num_classes = DATASET_CLASSES[args.dataset]
+            if not 0 <= label < num_classes:
+                raise ValueError(
+                    f"Class ID {label} in {path} is outside 0..{num_classes - 1} "
+                    f"for {args.dataset}."
+                )
             info = path.stat()
             identity = (info.st_dev, info.st_ino)
             if identity in seen_files:
@@ -211,23 +233,24 @@ def main() -> None:
     overall_min, overall_max = float("inf"), float("-inf")
     overall_sum, overall_sqsum, overall_count = 0.0, 0.0, 0
     out_dir.mkdir(parents=True, exist_ok=True)
+    expected_shape = None
 
     for shard_id, (s, e) in enumerate(shard_ranges, start=1):
         shard_samples = samples[s:e]
         data_list, label_list = [], []
 
         for img_path, label in shard_samples:
-            try:
-                x = load_and_normalize(img_path, args.size, interp, mean, std)
-            except Exception as ex:
-                print(f"[Warn] skip corrupted image: {img_path} ({ex})")
-                continue
+            x = load_and_normalize(img_path, args.size, interp, mean, std)
+            if expected_shape is None:
+                expected_shape = x.shape
+            if x.shape != expected_shape:
+                raise ValueError(
+                    f"Image {img_path} has size {x.shape[2]}x{x.shape[1]}; "
+                    f"expected {expected_shape[2]}x{expected_shape[1]}. "
+                    "Set --size to resize all images."
+                )
             data_list.append(x)
             label_list.append(label)
-
-        if not data_list:
-            print(f"[Warn] shard {shard_id} empty -- skipping")
-            continue
 
         data_np = np.stack(data_list, axis=0).astype(np.float32)  # (N, C, H, W)
         label_np = np.asarray(label_list, dtype=np.int64)         # (N,)
@@ -260,5 +283,15 @@ def main() -> None:
               "(SynQ-normalized space)")
 
 
+def main() -> int:
+    args = parse_args()
+    try:
+        export(args)
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(f"[Error] {exc}", file=sys.stderr)
+        return 2
+    return 0
+
+
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
