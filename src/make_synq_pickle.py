@@ -151,6 +151,19 @@ def chunk_indices(n: int, k: int) -> List[Tuple[int, int]]:
     return bounds
 
 
+def reduce_array(array: np.ndarray) -> tuple:
+    contiguous = np.ascontiguousarray(array)
+    return np.ndarray, (contiguous.shape, contiguous.dtype, pickle.PickleBuffer(contiguous))
+
+
+def write_array(path: Path, array: np.ndarray) -> None:
+    with path.open("wb") as handle:
+        # Use NumPy's public constructor so older SynQ environments can load the array.
+        pickler = pickle.Pickler(handle, protocol=5)
+        pickler.dispatch_table = {np.ndarray: reduce_array}
+        pickler.dump([array])
+
+
 def main() -> None:
     args = parse_args()
 
@@ -215,11 +228,8 @@ def main() -> None:
         data_path = out_dir / f"{args.prefix}_data_shard{shard_id}.pickle"
         label_path = out_dir / f"{args.prefix}_label_shard{shard_id}.pickle"
 
-        # SynQ loads with `np.concatenate(loaded, axis=0)`, so wrap in a list.
-        with open(data_path, "wb") as f:
-            pickle.dump([data_np], f, protocol=pickle.HIGHEST_PROTOCOL)
-        with open(label_path, "wb") as f:
-            pickle.dump([label_np], f, protocol=pickle.HIGHEST_PROTOCOL)
+        write_array(data_path, data_np)
+        write_array(label_path, label_np)
 
         print(f"[OK] shard {shard_id}: {len(label_np)} samples  "
               f"shape={data_np.shape}  dtype={data_np.dtype}  "
