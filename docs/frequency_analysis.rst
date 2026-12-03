@@ -13,8 +13,8 @@ Install the optional plotting dependency in the ShapeQ environment:
 
    python -m pip install matplotlib
 
-Compare the outputs from :doc:`cam_erasing` using the same resize size,
-sampling limit, and seed for both directories:
+Run :ref:`matched-cam-erasing` to create both input directories. Use the
+same resize size, sampling limit, and seed for the comparison.
 
 .. code-block:: shell
 

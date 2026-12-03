@@ -8,17 +8,28 @@ mean. The teacher evaluates the resulting view. The loss sends gradients
 through the retained pixels, while the main objective continues to evaluate
 the unmasked image.
 
+.. _matched-cam-erasing:
+
 Run an erasing experiment
 -------------------------
 
-.. code-block:: shell
+Run this pair from the repository root in Bash to generate an unmasked
+baseline and a run with CAM erasing. Both commands share the teacher, target
+class, seed, and stage schedule.
 
-   python src/shapeq.py --dataset imagenet --model_name resnet18 \
-     --target_class 281 --resolutions 84,140,224 --iters_per_stage 2,2,3 \
-     --batch_size 2 --total_images 2 --seed 0 \
+.. code-block:: bash
+
+   common=(
+     --dataset imagenet --model_name resnet18 --target_class 281
+     --resolutions 84,140,224 --iters_per_stage 2,2,3
+     --batch_size 2 --total_images 2 --seed 0 --save_cam_vis
+   )
+
+   python src/shapeq.py "${common[@]}" --output_dir outputs/shapeq/cam_baseline
+   python src/shapeq.py "${common[@]}" \
      --use_cam_erasing --lambda_adv_erase 0.05 --cam_erase_ratio 0.3 \
      --erase_min_stage 1 --erase_every 2 --erase_start_conf 0 \
-     --save_cam_vis --save_erased_cam --output_dir outputs/shapeq/cam_erasing
+     --save_erased_cam --output_dir outputs/shapeq/cam_erasing
 
 With this schedule, stage 0 uses the main objective, and stages 1 and 2 can
 apply erasing at iterations 0, 2, and so on. ``--erase_start_conf`` filters
@@ -60,10 +71,8 @@ step.
 Compare with an unmasked run
 ----------------------------
 
-Run the same command with the erasing and erased-CAM options removed. Keep
-the teacher, seed, stage schedule, class, and batch size the same, and write
-the result to ``outputs/shapeq/cam_baseline``. The seeded erasing jitter uses
-its own random stream so it does not shift the main-view jitter sequence.
+Erasing jitter uses its own seeded random stream, preserving the
+main-view jitter sequence across the two runs.
 
 Compare images with the same global index under both ``final/`` directories.
 In the loss histories, compare the shared columns such as ``onehot`` and
