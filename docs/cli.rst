@@ -58,6 +58,29 @@ See :doc:`quickstart` for a complete command.
      - Set the random seed, choose where to save outputs, and enable CAM
        visualization.
 
+.. _generation-outputs:
+
+Output files
+------------
+
+ShapeQ writes these files under ``--output_dir``.
+
+* ``final/synthetic_class*_img*.png`` contains individual labeled images.
+  The ``img`` suffix is the global image index across all batch ranges.
+  Use these files for diagnostics and :doc:`pickle_export`.
+* ``final/final_grid_batch*.png`` and ``final/latent_checkpoint_batch*.pt``
+  contain a preview grid and the final latent state for each global batch.
+* ``loss_history_batch*.txt`` contains tab-separated values for each
+  optimization step. Use ``stage`` and ``iteration`` together, since
+  the iteration index restarts for each stage.
+* ``stageN_HxH/`` contains previews for stage ``N`` at latent resolution
+  ``H``. Enable ``--save_cam_vis`` for the ``cam/`` subdirectory. Preview
+  filenames use the stage and iteration, so later batches can replace
+  previews at the same path.
+
+For measurements specific to a run mode, see :doc:`cam_erasing` and
+:doc:`residual_diagnostics`.
+
 Code entry points
 -----------------
 

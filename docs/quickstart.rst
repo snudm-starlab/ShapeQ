@@ -33,6 +33,8 @@ Open ``outputs/shapeq/quickstart`` and look for:
 * ``loss_history_batch0000.txt``, a tab-separated history of the optimization
   steps.
 
+See :ref:`generation-outputs` for the file layout in multi-batch runs.
+
 Continue with the :ref:`foreground-shuffle-comparison` to generate a matched
 pair and read the shape metrics alongside the images. To package the four
 samples from this run, follow :doc:`pickle_export`.
