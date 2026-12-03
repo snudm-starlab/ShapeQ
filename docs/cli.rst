@@ -57,3 +57,16 @@ See :doc:`quickstart` for a complete command.
    * - ``--seed``, ``--output_dir``, ``--save_cam_vis``
      - Set the random seed, choose where to save outputs, and enable CAM
        visualization.
+
+Code entry points
+-----------------
+
+* ``src/shapeq.py`` runs the Python generation CLI used in the
+  :doc:`quickstart`.
+* ``src/scripts/adaptive_erase/run_adaptive_gen.sh`` applies dataset profiles,
+  presets, and batch ranges. See the :doc:`generation_launcher`.
+* ``src/scripts/adaptive_erase/select_crop_erase_preset_mix.py`` selects a
+  balanced ImageNet sample set and writes its provenance. See :doc:`preset_mix`.
+* ``src/make_synq_pickle.py`` exports normalized images and labels from
+  explicit image directories. See :doc:`synq_export` for the CLI and file
+  layout.
