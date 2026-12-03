@@ -118,3 +118,5 @@ The output contains three items.
 Across the five presets, 750 classes use an erase image once and 250 use
 one twice. ``extra_class_count`` is 120 because each extra goes to a
 different class.
+
+Use :doc:`synq_export` to package the selected ``images/`` for SynQ.
