@@ -1,4 +1,4 @@
-"""Regression checks for the SynQ export contract and file handling."""
+"""Regression checks for the pickle export format and file handling."""
 
 from pathlib import Path
 import pickle
@@ -11,10 +11,10 @@ import numpy as np
 from PIL import Image
 
 
-SCRIPT = Path(__file__).resolve().parents[1] / 'src/make_synq_pickle.py'
+SCRIPT = Path(__file__).resolve().parents[1] / 'src/make_pickle.py'
 
 
-class SynQExportTest(unittest.TestCase):
+class PickleExportTest(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory()))
         self.flat = self.root / 'final'

@@ -19,7 +19,7 @@ The resulting 5,120-image dataset has these invariants:
 * every class appears in every preset;
 * 880 classes have five images and 120 classes have six images.
 
-The output is a flat image directory compatible with make_synq_pickle.py, plus
+The output is a flat image directory compatible with make_pickle.py, plus
 a CSV manifest and a JSON summary retaining source/preset provenance.
 """
 

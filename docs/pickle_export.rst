@@ -1,9 +1,9 @@
-Export images to SynQ
-=====================
+Export image and label pickles
+==============================
 
-Use ``src/make_synq_pickle.py`` to package ShapeQ images for SynQ's
-``DirectDataset``. The exporter takes explicit image directories and applies
-the selected dataset's RGB normalization before writing pickle shards.
+Use ``src/make_pickle.py`` to package ShapeQ images and class labels into
+paired pickle shards. The exporter takes explicit image directories and
+applies the selected dataset's RGB normalization.
 
 Create an export
 ----------------
@@ -14,10 +14,10 @@ the repository root with your ShapeQ environment active.
 
 .. code-block:: bash
 
-   python src/make_synq_pickle.py \
+   python src/make_pickle.py \
      --image_root outputs/shapeq/quickstart/final \
      --dataset imagenet --prefix shapeq_imagenet \
-     --output_dir outputs/shapeq/synq_pickles
+     --output_dir outputs/shapeq/pickles
 
 Pass each run's ``final/`` directory explicitly. For a :doc:`preset_mix`
 selection, pass its ``images/`` directory. The exporter reads labels from
@@ -30,8 +30,8 @@ an invalid class or size, the exporter stops before publishing the shard set.
 Use ``--size`` to resize varying inputs to a common size. Otherwise, all images
 must already have the same height and width.
 
-Shard format and SynQ configuration
------------------------------------
+Shard format and path prefixes
+------------------------------
 
 Each shard number has an image file and a matching label file.
 
@@ -42,14 +42,15 @@ Each shard number has an image file and a matching label file.
 * ``shapeq_imagenet_label_shard1.pickle`` contains a list holding a NumPy
   ``int64`` array of shape ``(N,)``. The two arrays use the same sample order.
 
-SynQ appends shard numbers 1 through 4 and ``.pickle`` to the paths in its
-HOCON configuration. Keep the export's default ``--shards 4`` for this
-loader. Set the two fields to the corresponding absolute filename prefixes.
+Shard numbers start at 1. Match ``--shards`` to the number your reader
+expects. For a HOCON training configuration that appends the shard number
+and ``.pickle``, set the data and label fields to the absolute filename
+prefixes.
 
 .. code-block:: text
 
-   generateDataPath = "/absolute/path/to/synq_pickles/shapeq_imagenet_data_shard"
-   generateLabelPath = "/absolute/path/to/synq_pickles/shapeq_imagenet_label_shard"
+   generateDataPath = "/absolute/path/to/pickles/shapeq_imagenet_data_shard"
+   generateLabelPath = "/absolute/path/to/pickles/shapeq_imagenet_label_shard"
 
 The exporter shuffles with ``--seed 42`` by default before splitting samples
 into shards of nearly equal length. Set ``--no_shuffle`` to keep input

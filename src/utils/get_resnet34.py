@@ -1,5 +1,4 @@
-"""
-SynQ: Accurate Zero-shot Quantization by Synthesis-aware Fine-tuning (ICLR 2025)
+"""CIFAR-100 ResNet-34 teacher and checkpoint loading.
 
 Authors:
 - Minjun Kim (minjun.kim@snu.ac.kr), Seoul National University
@@ -20,8 +19,8 @@ get_resnet34.py
     - codes for getting the ResNet-34 model for CIFAR-100 dataset
 
 This code is mainly based on
-    - ZeroQ: https://github.com/amirgholami/ZeroQ
-    - HAST: https://github.com/lihuantong/HAST
+    - Cai et al. (2020), https://arxiv.org/abs/2001.00281
+    - Li et al. (2023), https://arxiv.org/abs/2303.13826
 """
 from pathlib import Path
 

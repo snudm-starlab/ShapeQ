@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Export labeled ShapeQ images as normalized SynQ pickle shards.
+"""Export labeled ShapeQ images as normalized pickle shards.
 
-SynQ expects paired image and label pickles. Each pickle contains a list of
-arrays, either RGB float32 data in NCHW order or int64 class labels. Images
-are scaled to [0, 1] and normalized with the selected dataset's mean and
-standard deviation. Labels come from ShapeQ filenames or numeric class
+The exporter writes paired image and label pickles. Each pickle contains a
+list of arrays, either RGB float32 data in NCHW order or int64 class labels.
+Images are scaled to [0, 1] and normalized with the selected dataset's mean
+and standard deviation. Labels come from ShapeQ filenames or numeric class
 directories.
 """
 
@@ -38,7 +38,7 @@ _FLAT_PATTERN = re.compile(r"class[_]?(\d+)", re.IGNORECASE)
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(
-        description="Build SynQ-style normalized float32 pickles from ShapeQ PNGs",
+        description="Export ShapeQ images and labels as normalized pickle shards",
     )
     p.add_argument("--image_root", type=Path, action="append", required=True,
                    help="Image directory (flat ShapeQ output or class subdirs). "
@@ -46,16 +46,15 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--output_dir", type=Path, required=True,
                    help="Path to a new directory for the pickle shards")
     p.add_argument("--prefix", type=str, required=True,
-                   help="Filename prefix matching your hocon. "
+                   help="Filename prefix for each data and label shard. "
                         "Files become <prefix>_data_shard{i}.pickle / "
                         "<prefix>_label_shard{i}.pickle. "
                         "e.g. 'shapeq_cifar100' -> shapeq_cifar100_data_shard1.pickle")
     p.add_argument("--dataset", type=str, required=True,
                    choices=list(DATASET_STATS.keys()),
-                   help="Selects mean/std for SynQ-normalization")
+                   help="Selects the class range and RGB normalization statistics")
     p.add_argument("--shards", type=int, default=4,
-                   help="Number of output shards. SynQ DirectDataset hard-codes "
-                        "range(1, 5), so keep 4 unless you also patch SynQ.")
+                   help="Number of output shard pairs (default: 4)")
     p.add_argument("--size", type=int, default=0,
                    help="Resize to size x size. 0 = keep source resolution. "
                         "CIFAR teachers expect 32, ImageNet teachers expect 224.")
@@ -173,7 +172,7 @@ def reduce_array(array: np.ndarray) -> tuple:
 
 def write_array(path: Path, array: np.ndarray) -> None:
     with path.open("wb") as handle:
-        # Use NumPy's public constructor so older SynQ environments can load the array.
+        # Use NumPy's public constructor for compatibility across NumPy versions.
         pickler = pickle.Pickler(handle, protocol=5)
         pickler.dispatch_table = {np.ndarray: reduce_array}
         pickler.dump([array])
@@ -226,10 +225,6 @@ def export(args: argparse.Namespace) -> None:
         samples = [samples[i] for i in order]
 
     shard_ranges = chunk_indices(len(samples), args.shards)
-
-    if args.shards != 4:
-        print(f"[Warn] shards={args.shards} (SynQ DirectDataset expects exactly 4 "
-              f"unless you patch main_direct.py: `for i in range(1, 5)`).")
 
     out_dir.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=f".{out_dir.name}.tmp.", dir=out_dir.parent) as temp_dir:

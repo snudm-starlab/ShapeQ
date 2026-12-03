@@ -67,6 +67,6 @@ Code entry points
   presets, and batch ranges. See the :doc:`generation_launcher`.
 * ``src/scripts/adaptive_erase/select_crop_erase_preset_mix.py`` selects a
   balanced ImageNet sample set and writes its provenance. See :doc:`preset_mix`.
-* ``src/make_synq_pickle.py`` exports normalized images and labels from
-  explicit image directories. See :doc:`synq_export` for the CLI and file
+* ``src/make_pickle.py`` exports normalized images and labels from
+  explicit image directories. See :doc:`pickle_export` for the CLI and file
   layout.

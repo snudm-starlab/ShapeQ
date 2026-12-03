@@ -1,5 +1,4 @@
-"""
-SynQ: Accurate Zero-shot Quantization by Synthesis-aware Fine-tuning (ICLR 2025)
+"""Utility exports for the CIFAR-100 teacher loader.
 
 Authors:
 - Minjun Kim (minjun.kim@snu.ac.kr), Seoul National University
@@ -20,7 +19,7 @@ __init__.py
     - codes for importing all utility functions
 
 This code is mainly based on
-    - ZeroQ: https://github.com/amirgholami/ZeroQ
-    - HAST: https://github.com/lihuantong/HAST
+    - Cai et al. (2020), https://arxiv.org/abs/2001.00281
+    - Li et al. (2023), https://arxiv.org/abs/2303.13826
 """
 from utils.get_resnet34 import *

@@ -49,4 +49,4 @@ split a larger run.
    :caption: Reference
 
    cli
-   synq_export
+   pickle_export
