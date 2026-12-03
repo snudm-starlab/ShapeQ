@@ -9,10 +9,10 @@ directories.
 """
 
 import argparse
-import os
 import pickle
 import re
 import sys
+import tempfile
 from pathlib import Path
 from typing import List, Tuple
 
@@ -43,8 +43,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--image_root", type=Path, action="append", required=True,
                    help="Image directory (flat ShapeQ output or class subdirs). "
                         "Repeat to export from multiple directories.")
-    p.add_argument("--output_dir", type=str, required=True,
-                   help="Where to write pickle shards")
+    p.add_argument("--output_dir", type=Path, required=True,
+                   help="Path to a new directory for the pickle shards")
     p.add_argument("--prefix", type=str, required=True,
                    help="Filename prefix matching your hocon. "
                         "Files become <prefix>_data_shard{i}.pickle / "
@@ -180,10 +180,12 @@ def write_array(path: Path, array: np.ndarray) -> None:
 
 
 def export(args: argparse.Namespace) -> None:
+    out_dir = args.output_dir.expanduser().absolute()
+    if out_dir.exists() or out_dir.is_symlink():
+        raise FileExistsError(f"Output directory already exists: {out_dir}")
     roots = [root.expanduser().resolve() for root in args.image_root]
     if len(set(roots)) != len(roots):
         raise ValueError("Each --image_root must be a different directory.")
-    out_dir = Path(args.output_dir).expanduser().resolve()
 
     default_mean, default_std = DATASET_STATS[args.dataset]
     mean = np.array(args.mean if args.mean is not None else default_mean,
@@ -200,10 +202,10 @@ def export(args: argparse.Namespace) -> None:
 
     samples = []
     seen_files: set[tuple[int, int]] = set()
+    num_classes = DATASET_CLASSES[args.dataset]
     for root in roots:
         root_samples = collect_samples(root)
         for path, label in root_samples:
-            num_classes = DATASET_CLASSES[args.dataset]
             if not 0 <= label < num_classes:
                 raise ValueError(
                     f"Class ID {label} in {path} is outside 0..{num_classes - 1} "
@@ -223,16 +225,29 @@ def export(args: argparse.Namespace) -> None:
         rng.shuffle(order)
         samples = [samples[i] for i in order]
 
-    interp = get_interp(args.interp)
     shard_ranges = chunk_indices(len(samples), args.shards)
 
     if args.shards != 4:
         print(f"[Warn] shards={args.shards} (SynQ DirectDataset expects exactly 4 "
               f"unless you patch main_direct.py: `for i in range(1, 5)`).")
 
+    out_dir.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=f".{out_dir.name}.tmp.", dir=out_dir.parent) as temp_dir:
+        staging_dir = Path(temp_dir) / "shards"
+        staging_dir.mkdir()
+        write_shards(args, samples, shard_ranges, mean, std, staging_dir)
+        if out_dir.exists() or out_dir.is_symlink():
+            raise FileExistsError(f"Output directory already exists: {out_dir}")
+        staging_dir.rename(out_dir)
+    print(f"[Done] exported {len(samples)} images to {out_dir}")
+
+
+def write_shards(args: argparse.Namespace, samples: List[Tuple[Path, int]],
+                 shard_ranges: List[Tuple[int, int]], mean: np.ndarray,
+                 std: np.ndarray, out_dir: Path) -> None:
+    interp = get_interp(args.interp)
     overall_min, overall_max = float("inf"), float("-inf")
     overall_sum, overall_sqsum, overall_count = 0.0, 0.0, 0
-    out_dir.mkdir(parents=True, exist_ok=True)
     expected_shape = None
 
     for shard_id, (s, e) in enumerate(shard_ranges, start=1):
