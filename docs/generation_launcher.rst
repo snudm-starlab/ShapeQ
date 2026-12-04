@@ -98,6 +98,11 @@ the first shards get one extra batch when the split is uneven. To specify the
 range yourself, use ``BATCH_START`` (inclusive) and ``BATCH_END`` (exclusive)
 in place of the shard settings.
 
+The shard settings must satisfy ``0 <= SHARD_ID < NUM_SHARDS``.
+``NUM_SHARDS`` can be at most the number of global batches, which is
+``ceil(TOTAL / BATCH)``. For example, ``TOTAL=6 BATCH=2`` gives three batches
+and allows at most three shards. ``NUM_SHARDS=4`` stops before generation.
+
 Keep ``TOTAL``, ``BATCH``, ``SEED``, the teacher, and the other generation
 settings the same across shards. Each shard uses the same global class
 schedule and keeps the global image indices in its output filenames. The
