@@ -25,8 +25,10 @@ See :doc:`quickstart` for a complete command.
      - Set a zero-based class ID for every image. Use ``-1`` to generate
        images across classes.
    * - ``--batch_size``, ``--total_images``
-     - Set the batch size and requested sample count. Choose an exact
-       multiple of the batch size for an exact output count.
+     - Set the batch size and requested sample count. An unsharded run
+       writes full batches, so ``--batch_size 2 --total_images 3`` produces
+       four images. With ``--balanced_labels`` and ``--target_class -1``,
+       the requested count must be divisible by the batch size.
    * - ``--use_shape_shuffle``, ``--shape_loss_mode``
      - Enable the shape loss and choose how teacher predictions are evaluated
        on perturbed views.
