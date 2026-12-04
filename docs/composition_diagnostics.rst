@@ -18,13 +18,15 @@ grid instead, replace ``--input_dir`` with ``--grid_image`` and supply
 ``--grid_count`` and a common ``--target_class`` for its images. Match
 ``--model_name`` to the teacher that generated the input images.
 
-The Bash launcher also accepts these settings through environment variables.
-Set ``TARGET_CLASS=-1`` to read class IDs from individual filenames.
+The Bash launcher can run the same diagnostic using environment variables.
+``TARGET_CLASS=-1`` reads class IDs from individual filenames. This example
+uses a separate output directory so both reports can be inspected.
 
 .. code-block:: shell
 
-   INPUT_DIR=outputs/shapeq/quickstart/final TARGET_CLASS=-1 \
-     OUT=outputs/shapeq/quickstart_composition \
+   INPUT_DIR=outputs/shapeq/quickstart/final MODEL=resnet18 TARGET_CLASS=-1 \
+     MAX_IMAGES=2 PART_BLOCKS=2 BROKEN_BLOCKS=3 BROKEN_TRIALS=1 \
+     OUT=outputs/shapeq/quickstart_composition_bash \
      bash src/scripts/adaptive_erase/run_composition_diagnostic.sh
 
 Read the results
