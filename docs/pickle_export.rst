@@ -25,6 +25,11 @@ individual ShapeQ filenames and skips preview grids. It also accepts numeric
 class directories such as ``class_0042/`` or ``42/``. Repeat ``--image_root``
 to combine directories that share the same dataset and class IDs.
 
+Pass a single path for each input directory. The exporter rejects paths
+that resolve to the same directory, including symbolic-link aliases. If an
+alias points to a directory you already supplied, drop the duplicate
+``--image_root`` argument.
+
 Choose a new ``--output_dir``. If any sample fails to decode or an input has
 an invalid class or size, the exporter stops before publishing the shard set.
 Use ``--size`` to resize varying inputs to a common size. Otherwise, all images
