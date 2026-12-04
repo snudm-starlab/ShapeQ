@@ -32,3 +32,7 @@ their log-amplitude FFTs.
 (``LF_Ratio``) and the ratio of mean amplitudes above and below it
 (``HF_LF_Ratio``). The ``DC_Power`` column is the normalized amplitude at
 zero frequency. Keep the resize size and cutoff fixed when comparing runs.
+
+``--lf_cutoff`` is a fraction of the retained integer-radius bins. For a
+224 × 224 image there are 112 bins, so ``--lf_cutoff 0.25`` includes the
+first 28 bins, from radius 0 through 27.
