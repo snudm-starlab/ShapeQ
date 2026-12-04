@@ -35,6 +35,18 @@ is the preset number and ``S`` is the seed. By default their roots are
 ``outputs/adaptive_erase/resnet50_preset_mix``. Set a separate ``OUT_ROOT``
 for each variant when comparing settings at the same seed.
 
+For sharded generation, set a different ``OUT_ROOT`` for each shard. The
+mix launcher sets each preset's output path using its preset number and
+seed. This preview shows how two shards can use separate output roots.
+
+.. code-block:: bash
+
+   for shard in 0 1; do
+       DRY_RUN=1 PRESETS=2 GEN_BATCH=2 IMAGES_PER_PRESET=4 \
+         SHARD_ID="$shard" NUM_SHARDS=2 OUT_ROOT="outputs/shapeq/crop_shard_$shard" \
+         bash src/scripts/adaptive_erase/run_imagenet_resnet18_crop_preset_mix.sh
+   done
+
 Check crop consistency on a matched pair
 -----------------------------------------
 

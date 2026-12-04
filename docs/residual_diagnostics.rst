@@ -9,6 +9,12 @@ original and masked images using the same teacher and captures Stage 3
 Grad-CAM on each view. This measurement leaves latent optimization and batch
 normalization statistics unchanged.
 
+For the three-stage CIFAR10 ResNet-20 teacher, the classifier CAM uses
+``features.stage3`` and Grad-CAM uses ``features.stage2``. The startup log
+prints the selected layer names under ``CAM hook`` and ``Diagnostic hook``.
+Look for the resulting measurements in the ``stage3_*`` outputs described
+below.
+
 Configure the measurement
 -------------------------
 

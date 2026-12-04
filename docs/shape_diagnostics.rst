@@ -17,6 +17,21 @@ Pass several ``final/`` directories to compare runs. Use the teacher and
 dataset normalization that produced the images. The script reads the target
 class from each filename unless you supply ``--target_class``.
 
+Analyze CIFAR10 images
+----------------------
+
+To analyze the output of the :ref:`foreground-shuffle-comparison`, use the
+CIFAR10 dataset settings and the layer names of its ResNet-20 teacher.
+
+.. code-block:: shell
+
+   python src/analyze_shape_diagnostics.py \
+     --image_dirs outputs/shapeq/foreground_shuffle/final \
+     --dataset cifar10 --model_name resnet20_cifar10 --img_size 32 \
+     --gradcam_layer features.stage2 --classifier_feature_layer features.stage3 \
+     --occlusion_patch 8 --occlusion_stride 8 --max_images 1 --device cpu \
+     --output_dir outputs/shapeq/foreground_diagnostics
+
 Read the outputs
 ----------------
 
