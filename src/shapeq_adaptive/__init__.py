@@ -1,2 +1,1 @@
-"""Adaptive ShapeQ generator components."""
-
+"""Activation concentration and CAM erasing for ShapeQ."""

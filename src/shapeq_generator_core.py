@@ -1,1116 +1,159 @@
-"""
-Coarse-to-Fine Synthetic Image Generator (Data-Free)
+"""Coarse-to-fine latent optimization for ShapeQ."""
 
-핵심 아이디어:
-    저해상도 latent를 최적화 변수로 사용하여 bilinear upsampling 후 teacher에 전달.
-    저해상도에서는 texture 표현이 물리적으로 불가능하므로 coarse shape만 형성 가능.
-    Resolution을 점진적으로 높여가며 coarse shape → fine detail 순서로 형성.
-
-    해상도 제약 하나만으로 texture shortcut을 방지:
-      - 28x28 latent를 bilinear upsample하면 high-frequency 성분 생성 불가 (Nyquist 한계)
-      - Texture, fine pattern, adversarial noise 모두 불가능
-      - Teacher가 올바르게 분류하려면 coarse spatial structure(shape)만 가능
-      - 이는 loss function이 아닌 파라미터 공간 제약으로 shape을 강제하는 것
-
-    모든 stage에서 RGB(3ch) + BN matching을 사용:
-      - BN matching은 53개 BN layer에서 dense gradient를 제공하는 핵심 신호
-      - 저해상도에서 BN을 제거하면 gradient 신호가 너무 약해짐
-      - 해상도 제약이 이미 texture를 방지하므로 추가 제약 불필요
-
-Resolution Progression:
-    Stage 1:  latent 28x28   (RGB, BN) -> coarse shape 형성
-    Stage 2:  latent 56x56   (RGB, BN) -> 부위 분화
-    Stage 3:  latent 112x112 (RGB, BN) -> 경계 선명화
-    Stage 4:  latent 224x224 (RGB, BN) -> 최종 detail
-
-Gradient 경로:
-    loss -> output -> teacher(image_224) -> bilinear_upsample -> latent
-    bilinear은 미분 가능 -> gradient 정상 흐름
-    Teacher는 항상 224x224를 보므로 BN statistics 문제 없음
-"""
-
-import os
-import time
 from pathlib import Path
 
-import numpy as np
 import torch
 import torch.nn as nn
-from torch.nn import functional as F
+import torch.nn.functional as F
 from torchvision.utils import save_image
 
-from pytorchcv.model_provider import get_model as ptcv_get_model
+from pytorchcv.models.resnet import resnet18, resnet50
+from pytorchcv.models.resnet_cifar import resnet20_cifar10
+from shapeq_adaptive.cam_control import CamConcentrationMixin
+from shapeq_adaptive.erasing import CamErasingMixin
+from shapeq_generator_config import PROFILES
+from utils.get_resnet34 import resnet34_get_model
 
 
-# ==============================================================================
-# Shape Shuffle Loss Helper
-# ==============================================================================
+TEACHERS = {
+    'resnet18': resnet18,
+    'resnet50': resnet50,
+    'resnet20_cifar10': resnet20_cifar10,
+}
+TORCH_SEED_RANGE = 2**64
 
-def patch_shuffle(images, patch_size=4, generator=None):
-    """
-    Differentiable patch shuffle 함수.
-    이미지를 non-overlapping 패치로 분할 후 무작위 셔플하여 재구성.
-
-    Args:
-        images: (B, C, H, W) 텐서
-        patch_size: 패치 크기 (기본값 4)
-        generator: optional RNG stream (main jitter와 독립적인 A/B 비교용)
-    Returns:
-        셔플된 이미지 (B, C, H, W)
-    """
-    B, C, H, W = images.shape
-    assert H % patch_size == 0 and W % patch_size == 0, \
-        f"Image size ({H}x{W}) must be divisible by patch_size ({patch_size})"
-
-    num_patches_h = H // patch_size
-    num_patches_w = W // patch_size
-    num_patches = num_patches_h * num_patches_w
-
-    # 패치로 분할: (B, C, num_patches_h, patch_size, num_patches_w, patch_size)
-    patches = images.view(B, C, num_patches_h, patch_size, num_patches_w, patch_size)
-    # (B, C, num_patches_h, num_patches_w, patch_size, patch_size)로 변환
-    patches = patches.permute(0, 1, 2, 4, 3, 5).contiguous()
-    # (B, C, num_patches, patch_size, patch_size)로 reshape
-    patches = patches.view(B, C, num_patches, patch_size, patch_size)
-
-    # 패치 순서 셔플 (배치 내 동일한 셔플 순서 적용)
-    idx = torch.randperm(
-        num_patches, device=images.device, generator=generator)
-    patches = patches[:, :, idx, :, :]
-
-    # 다시 이미지로 재구성
-    patches = patches.view(B, C, num_patches_h, num_patches_w, patch_size, patch_size)
-    patches = patches.permute(0, 1, 2, 4, 3, 5).contiguous()
-    shuffled = patches.view(B, C, H, W)
-
-    return shuffled
-
-
-# ==============================================================================
-# BN Statistics Matching
-# ==============================================================================
 
 class BNStatisticsMatcher:
-    """
-    Teacher model의 BatchNorm layer에 hook을 등록하여
-    BN statistics matching loss를 계산하는 클래스.
-    """
-    def __init__(self, teacher_model):
-        self.teacher_model = teacher_model
-        self.mean_list = []
-        self.var_list = []
-        self.teacher_running_mean = []
-        self.teacher_running_var = []
-        self.hooks = []
+    """Measure the difference from the frozen teacher's BN statistics."""
+
+    def __init__(self, teacher):
+        self.losses = []
         self.enabled = True
-        self.mse_loss = nn.MSELoss()
-        self._register_hooks()
+        for module in teacher.modules():
+            if isinstance(module, nn.BatchNorm2d):
+                module.register_forward_hook(self._capture)
 
-    def _register_hooks(self, verbose=True):
-        hook_count = 0
-        for name, m in self.teacher_model.named_modules():
-            if isinstance(m, nn.BatchNorm2d):
-                hook = m.register_forward_hook(self._hook_fn_forward)
-                self.hooks.append(hook)
-                hook_count += 1
-        if verbose:
-            print(f"  [BNStatisticsMatcher] {hook_count}개의 BatchNorm2d layer에 hook 등록")
-
-    def _hook_fn_forward(self, module, _input, output):
-        if not self.enabled:
-            return
-        _input = _input[0]
-        mean = _input.mean([0, 2, 3])
-        var = _input.var([0, 2, 3], unbiased=False)
-        self.mean_list.append(mean)
-        self.var_list.append(var)
-        self.teacher_running_mean.append(module.running_mean)
-        self.teacher_running_var.append(module.running_var)
-
-    def clear(self):
-        self.mean_list.clear()
-        self.var_list.clear()
-        self.teacher_running_mean.clear()
-        self.teacher_running_var.clear()
+    def _capture(self, module, inputs, _output):
+        if self.enabled:
+            activations = inputs[0]
+            mean = activations.mean(dim=(0, 2, 3))
+            variance = activations.var(dim=(0, 2, 3), unbiased=False)
+            self.losses.append((mean, variance, module.running_mean, module.running_var))
 
     def compute_loss(self):
-        if len(self.mean_list) == 0:
-            device = next(self.teacher_model.parameters()).device
-            return torch.zeros(1, device=device)
-
-        device = self.mean_list[0].device
-        bns_loss = torch.zeros(1, device=device)
-
-        for i, ith_mean in enumerate(self.mean_list):
-            bns_loss = bns_loss + self.mse_loss(ith_mean, self.teacher_running_mean[i]) + \
-                       self.mse_loss(self.var_list[i], self.teacher_running_var[i])
-
-        bns_loss = bns_loss / len(self.mean_list)
-        return bns_loss
-
-    def remove_hooks(self):
-        for hook in self.hooks:
-            hook.remove()
-        self.hooks.clear()
+        return sum(F.mse_loss(mean, teacher_mean) + F.mse_loss(variance, teacher_variance)
+                   for mean, variance, teacher_mean, teacher_variance in self.losses) / len(self.losses)
 
 
-# ==============================================================================
-# Coarse-to-Fine Generator
-# ==============================================================================
-
-class CoarseToFineGenerator:
-    """
-    Coarse-to-Fine Pipeline으로 local shape을 가진 합성 이미지를 생성합니다.
-
-    저해상도 latent -> bilinear upsample -> 224x224 teacher forward
-    Resolution을 점진적으로 높여가며 coarse shape -> fine detail 순서로 형성.
-
-    모든 stage에서 RGB(3ch) + BN matching 사용.
-    해상도 제약만으로 texture shortcut을 방지.
-    """
-
+class ShapeQGenerator(CamConcentrationMixin, CamErasingMixin):
     def __init__(self, args):
         self.args = args
+        self.profile = PROFILES[args.dataset]
+        self.image_size = self.profile.resolutions[-1]
+        self.stages = tuple(zip(args.resolutions, args.iters_per_stage))
         self.device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-
-        # Dataset-specific normalization constants
-        if args.dataset == 'cifar10':
-            norm_mean = [0.49139968, 0.48215827, 0.44653124]
-            norm_std = [0.24703233, 0.24348505, 0.26158768]
-        elif args.dataset == 'cifar100':
-            norm_mean = [0.50705882, 0.48666667, 0.44078431]
-            norm_std = [0.26745098, 0.25568627, 0.27607843]
-        else:  # ImageNet
-            norm_mean = [0.485, 0.456, 0.406]
-            norm_std = [0.229, 0.224, 0.225]
-        # shape: (1, 3, 1, 1) for broadcasting
-        self.norm_mean = torch.tensor(norm_mean, device=self.device).view(1, 3, 1, 1)
-        self.norm_std = torch.tensor(norm_std, device=self.device).view(1, 3, 1, 1)
-
-        # Stage 설정 구성
-        self.stages = self._build_stages(args)
-
-        print(f"{'=' * 70}")
-        print(f"  Coarse-to-Fine Synthetic Image Generator")
-        print(f"  Device: {self.device}")
-        print(f"{'=' * 70}")
-        print(f"  [Model]")
-        print(f"    model_name     = {args.model_name}")
-        print(f"    dataset        = {args.dataset}")
-        print(f"    num_classes    = {args.num_classes}")
-        print(f"    img_size       = {args.img_size}")
-        print(f"  [Data]")
-        print(f"    batch_size     = {args.batch_size}")
-        print(f"    total_images   = {args.total_images}")
-        print(f"  [Stages]")
-        print(f"    resolutions    = {args.resolutions}")
-        print(f"    iters_per_stage= {args.iters_per_stage}")
-        print(f"    stages         = {self.stages}")
-        print(f"    transition_noise = {args.stage_transition_noise}")
-        print(f"  [Optimizer]")
-        print(f"    lr             = {args.lr}")
-        print(f"    lr_schedule    = {args.lr_schedule}")
-        print(f"    lr_min_ratio   = {args.lr_min_ratio}")
-        print(f"    bn_patience    = {args.bn_patience}")
-        print(f"  [Loss Weights]")
-        print(f"    lambda_onehot  = {args.lambda_onehot}")
-        print(f"    lambda_bn      = {args.lambda_bn}")
-        print(f"    lambda_tv      = {args.lambda_tv}")
-        print(f"    lambda_cam     = {args.lambda_cam}")
-        print(f"    lambda_cam_compact = {args.lambda_cam_compact}")
-        print(f"    lambda_edge    = {args.lambda_edge}")
-        print(f"    lambda_l2      = {args.lambda_l2}")
-        print(f"  [Shape Shuffle Loss]")
-        print(f"    use_shape_shuffle = {args.use_shape_shuffle}")
-        print(f"    lambda_shape   = {args.lambda_shape}")
-        print(f"    patch_size     = {args.patch_size}")
-        print(f"  [Loss Targets]")
-        print(f"    cam_target_entropy  = {args.cam_target_entropy}")
-        print(f"    edge_target_entropy = {args.edge_target_entropy}")
-        print(f"  [Regularization]")
-        print(f"    input_normalize = {not args.no_input_normalize}")
-        if not args.no_input_normalize:
-            print(f"    norm_mean      = {self.norm_mean.flatten().tolist()}")
-            print(f"    norm_std       = {self.norm_std.flatten().tolist()}")
-        else:
-            print(f"    tanh_scale     = {args.tanh_scale}")
-        print(f"    jitter_padding = {args.jitter_padding}")
-        print(f"  [Logging]")
-        print(f"    log_interval   = {args.log_interval}")
-        print(f"    vis_interval   = {args.vis_interval}")
-        print(f"    output_dir     = {args.output_dir}")
-        print(f"{'=' * 70}")
-
-        # 1. Teacher model 로드
-        print(f"\n[1/2] Teacher model 로드: {args.model_name}")
-        self.teacher_model = self._load_teacher_model()
-
-        # 2. BN Statistics Matcher 초기화
-        print(f"\n[2/3] BN Statistics Matcher 초기화")
+        self.mean = torch.tensor(self.profile.mean, device=self.device).view(1, 3, 1, 1)
+        self.std = torch.tensor(self.profile.std, device=self.device).view(1, 3, 1, 1)
+        self.teacher_model = self._load_teacher()
         self.bn_matcher = BNStatisticsMatcher(self.teacher_model)
-
-        # 3. CAM Compactness 설정
-        print(f"\n[3/3] CAM Compactness 설정")
         self._setup_cam()
+        self.labels = self._create_labels()
 
-        # Loss 함수
-        self.criterion = nn.CrossEntropyLoss().to(self.device)
-
-        # Optional structural loss가 main-path jitter RNG를 바꾸지 않도록 분리.
-        self._shape_shuffle_gen = None
-        # ResNet-18 crop-consistency를 위한 별도 optional RNG stream.
-        self._crop_consistency_gen = None
-
-        # 출력 디렉토리 생성
-        os.makedirs(args.output_dir, exist_ok=True)
-        for stage_idx, (res, _) in enumerate(self.stages):
-            os.makedirs(os.path.join(args.output_dir, f'stage{stage_idx}_{res}x{res}'), exist_ok=True)
-
-        print(f"\n출력 디렉토리: {args.output_dir}")
-        print(f"{'=' * 70}")
-
-    def _build_stages(self, args):
-        """--resolutions와 --iters_per_stage로부터 stage 리스트를 구성합니다."""
-        resolutions = args.resolutions
-        iters = args.iters_per_stage
-
-        if len(iters) == 1:
-            iters = iters * len(resolutions)
-
-        if len(resolutions) != len(iters):
-            raise ValueError(
-                f"--resolutions ({len(resolutions)}개)와 "
-                f"--iters_per_stage ({len(iters)}개)의 개수가 다릅니다."
-            )
-
-        return list(zip(resolutions, iters))
-
-    def _load_teacher_model(self):
-        """Pretrained teacher model 로드."""
-        checkpoint_path = getattr(self.args, 'teacher_checkpoint', None)
-        if self.args.model_name == 'resnet34_cifar100':
-            if self.args.dataset != 'cifar100':
-                raise ValueError(
-                    'resnet34_cifar100 requires --dataset cifar100')
-            if checkpoint_path is None:
-                checkpoint_path = (
-                    Path(__file__).resolve().parents[1]
-                    / 'checkpoints' / 'resnet34.pth'
-                )
-            from utils.get_resnet34 import resnet34_get_model
-            model = resnet34_get_model(
-                checkpoint_path=checkpoint_path,
-                map_location='cpu',
-                device=self.device,
-            )
+    def _load_teacher(self):
+        name = self.args.model_name
+        checkpoint = self.args.teacher_checkpoint
+        if name == 'resnet34_cifar100':
+            default_path = Path(__file__).resolve().parents[1] / 'checkpoints' / 'resnet34.pth'
+            teacher = resnet34_get_model(checkpoint or default_path, device=self.device)
         else:
-            model = ptcv_get_model(self.args.model_name, pretrained=True)
-            if checkpoint_path is not None:
-                checkpoint = torch.load(
-                    Path(checkpoint_path).expanduser(), map_location='cpu')
-                if isinstance(checkpoint, dict):
-                    checkpoint = checkpoint.get(
-                        'state_dict', checkpoint.get('model_state_dict', checkpoint))
-                checkpoint = {
-                    (key[7:] if key.startswith('module.') else key): value
-                    for key, value in checkpoint.items()
-                }
-                model.load_state_dict(checkpoint)
-        model = model.to(self.device)
-        model.eval()
-        for param in model.parameters():
-            param.requires_grad = False
-        return model
+            teacher = TEACHERS[name](pretrained=checkpoint is None)
+            if checkpoint is not None:
+                state = torch.load(checkpoint.expanduser(), map_location='cpu', weights_only=True)
+                state = state.get('state_dict', state.get('model_state_dict', state))
+                teacher.load_state_dict({key.removeprefix('module.'): value for key, value in state.items()})
+        return teacher.to(self.device).eval().requires_grad_(False)
 
-    def _random_jitter(self, images, padding=4, generator=None):
-        """Input jittering (Translation invariance & Robustness).
+    def _create_labels(self):
+        classes = self.profile.num_classes
+        total = classes * self.args.images_per_class
+        labels = (torch.arange(total) + self.args.seed % classes) % classes
+        random = torch.Generator().manual_seed((self.args.seed + 20011) % TORCH_SEED_RANGE)
+        return labels[torch.randperm(total, generator=random)]
 
-        generator를 넘기면 전역 RNG 대신 해당 generator에서 offset을 뽑는다.
-        """
-        B, C, H, W = images.shape
-        padded = F.pad(images, (padding, padding, padding, padding), mode='reflect')
+    def _random_jitter(self, images, generator=None):
+        padding = self.profile.jitter
+        height, width = images.shape[-2:]
+        padded = F.pad(images, (padding,) * 4, mode='reflect')
+        top = torch.randint(2 * padding, (len(images),), device=images.device, generator=generator)
+        left = torch.randint(2 * padding, (len(images),), device=images.device, generator=generator)
+        return torch.stack([image[:, y:y + height, x:x + width] for image, y, x in zip(padded, top, left)])
 
-        top = torch.randint(0, 2 * padding, (B,), device=images.device,
-                            generator=generator)
-        left = torch.randint(0, 2 * padding, (B,), device=images.device,
-                             generator=generator)
-
-        jittered_list = []
-        for i in range(B):
-            t, l = top[i], left[i]
-            jittered_list.append(padded[i:i+1, :, t:t+H, l:l+W])
-
-        return torch.cat(jittered_list, dim=0)
+    def _pixels(self, latent):
+        pixels = (latent.tanh() + 1) / 2
+        if pixels.shape[-2:] != (self.image_size, self.image_size):
+            pixels = F.interpolate(pixels, size=self.image_size, mode='bilinear', align_corners=False)
+        return pixels
 
     def _latent_to_image(self, latent):
-        """
-        Latent를 img_size 이미지로 변환합니다.
+        return (self._pixels(latent) - self.mean) / self.std
 
-        [input_normalize 모드 (기본값)]
-          1. tanh → (-1, +1)
-          2. [0, 1] 범위로 변환 (픽셀 공간)
-          3. Dataset normalization: (pixel - mean) / std
-          → Teacher가 기대하는 입력 분포로 매핑되어
-            자연스러운 색상 분포의 이미지가 생성됩니다.
-
-        [no_input_normalize 모드 (--no_input_normalize)]
-          기존 방식: tanh_scale * tanh(latent)을 teacher에 직접 입력.
-        """
-        if self.args.no_input_normalize:
-            # 기존 방식: tanh_scale * tanh(latent) 직접 사용
-            image = self.args.tanh_scale * torch.tanh(latent)
-            img_size = self.args.img_size
-            if image.shape[2] == img_size and image.shape[3] == img_size:
-                return image
-            return F.interpolate(image, size=img_size, mode='bilinear',
-                                 align_corners=False)
-
-        # 정규화 모드: tanh → [0,1] → dataset normalization
-        pixel = (torch.tanh(latent) + 1.0) / 2.0  # [0, 1] 범위
-
-        img_size = self.args.img_size
-        if pixel.shape[2] != img_size or pixel.shape[3] != img_size:
-            pixel = F.interpolate(pixel, size=img_size, mode='bilinear',
-                                  align_corners=False)
-
-        # Teacher가 기대하는 정규화 적용
-        image = (pixel - self.norm_mean) / self.norm_std
-        return image
-
-    def _setup_cam(self):
-        """CAM compactness 계산을 위한 hook과 FC weights 설정."""
-        # 마지막 Conv2d layer에 hook 등록 (feature map 캡처)
-        self._cam_features = None
-        last_conv = None
-        last_conv_name = None
-        for name, m in self.teacher_model.named_modules():
-            if isinstance(m, nn.Conv2d):
-                last_conv = m
-                last_conv_name = name
-
-        def cam_hook(module, input, output):
-            self._cam_features = output
-        last_conv.register_forward_hook(cam_hook)
-
-        # FC layer weights 참조
-        fc_layer = None
-        for name, m in self.teacher_model.named_modules():
-            if isinstance(m, nn.Linear):
-                fc_layer = m
-        self._fc_weights = fc_layer.weight  # [num_classes, channels]
-
-        print(f"  CAM hook: last conv = {last_conv_name}")
-        print(f"  FC weights shape: {self._fc_weights.shape}")
-
-    def compute_cam_compactness_loss(self, labels):
-        """
-        CAM의 spatial compactness를 측정 (margin 방식).
-
-        Teacher forward 후에 호출 (self._cam_features가 채워진 상태).
-        CAM = FC_weights[label] * feature_map -> class별 spatial heatmap.
-        이 heatmap의 spatial entropy가 target 이상이면 loss > 0,
-        target 이하이면 loss = 0 (충분히 집중됨).
-
-        7x7 heatmap 기준:
-            entropy = 0    -> 1개 위치만 활성 (비현실적)
-            entropy ~ 2.5  -> 약 12개 위치 활성 (적정 객체 크기)
-            entropy = 3.89 -> 49개 전부 균등 (흩어진 components)
-
-        Returns:
-            cam_loss: max(0, entropy - target_entropy)의 batch 평균
-        """
-        features = self._cam_features  # [B, C, H, W], e.g., [B, 2048, 7, 7]
-        B = features.shape[0]
-
-        # Class-specific weights from FC layer
-        weights = self._fc_weights[labels]  # [B, C]
-
-        # CAM = weighted channel sum
-        cam = (features * weights.unsqueeze(-1).unsqueeze(-1)).sum(dim=1)  # [B, H, W]
-        cam = F.relu(cam)  # positive contributions only
-
-        # Normalize to spatial probability distribution
-        cam_flat = cam.view(B, -1)  # [B, H*W]
-        cam_prob = cam_flat / (cam_flat.sum(dim=1, keepdim=True) + 1e-8)
-
-        # Spatial entropy: high = spread out, low = concentrated
-        entropy = -(cam_prob * torch.log(cam_prob + 1e-8)).sum(dim=1)  # [B]
-        self._last_cam_entropy = entropy.mean().item()
-
-        # Margin: entropy가 target 이하이면 loss = 0
-        cam_loss = torch.clamp(entropy - self.args.cam_target_entropy, min=0)
-
-        return cam_loss.mean()
-
-    def compute_cam_compact_loss(self, labels):
-        """
-        CAM heatmap의 무게중심 대비 분산을 최소화.
-
-        CAM entropy는 활성 위치의 "개수"만 제한하고, 그 위치들이
-        공간적으로 붙어있는지 흩어져있는지는 구분하지 못한다.
-        이 loss는 CAM heatmap을 확률 분포로 보고 무게중심 대비
-        가중 분산을 계산하여, 활성이 한 곳에 뭉치도록 유도한다.
-
-        CAM entropy와의 역할 분담:
-            - CAM entropy: 활성 위치 개수 제한 + margin으로 과집중 방지
-            - CAM compact: 활성 위치들이 공간적으로 모이도록 강제
-
-        Returns:
-            cam_compact_loss: scalar
-        """
-        features = self._cam_features  # [B, C, H, W]
-        B, _, H, W = features.shape
-        weights = self._fc_weights[labels]  # [B, C]
-
-        cam = (features * weights.unsqueeze(-1).unsqueeze(-1)).sum(dim=1)  # [B, H, W]
-        cam = F.relu(cam)
-
-        # CAM을 확률 분포로 정규화
-        cam_flat = cam.view(B, -1)  # [B, H*W]
-        cam_prob = cam_flat / (cam_flat.sum(dim=1, keepdim=True) + 1e-8)
-        cam_prob = cam_prob.view(B, H, W)  # [B, H, W]
-
-        # 좌표 grid 생성 (0~1 정규화)
-        coords_y = torch.linspace(0, 1, H, device=features.device).view(1, H, 1).expand(B, H, W)
-        coords_x = torch.linspace(0, 1, W, device=features.device).view(1, 1, W).expand(B, H, W)
-
-        # 무게중심 계산
-        center_y = (coords_y * cam_prob).sum(dim=[1, 2], keepdim=True)  # [B, 1, 1]
-        center_x = (coords_x * cam_prob).sum(dim=[1, 2], keepdim=True)  # [B, 1, 1]
-
-        # 무게중심 대비 가중 분산
-        dist_sq = (coords_y - center_y).pow(2) + (coords_x - center_x).pow(2)  # [B, H, W]
-        compact_loss = (cam_prob * dist_sq).sum(dim=[1, 2])  # [B]
-
-        return compact_loss.mean()
-
-    def _get_cam_heatmap(self, labels):
-        """
-        현재 캡처된 feature map으로부터 CAM heatmap을 계산한다.
-        Teacher forward 후에 호출해야 한다.
-
-        Returns:
-            cam: [B, H_feat, W_feat] (e.g., [B, 7, 7])
-        """
-        features = self._cam_features  # [B, C, H, W]
-        weights = self._fc_weights[labels]  # [B, C]
-        cam = (features * weights.unsqueeze(-1).unsqueeze(-1)).sum(dim=1)  # [B, H, W]
-        cam = F.relu(cam)
-        return cam
-
-    def compute_edge_concentration_loss(self, image):
-        """
-        이미지 edge의 spatial concentration을 측정.
-
-        Edge magnitude의 spatial entropy를 계산:
-            - entropy 높음 → edge가 이미지 전체에 흩어져 있음 (texture/noise)
-            - entropy 낮음 → edge가 특정 위치에 집중됨 (contour/boundary)
-
-        TV loss와의 차이:
-            - TV: edge 자체를 줄임 (전체 smooth)
-            - Edge concentration: edge는 허용하되 한 곳에 모이도록 유도
-
-        Args:
-            image: [B, 3, H, W] - 현재 생성 이미지
-
-        Returns:
-            edge_conc_loss: margin 적용된 entropy (scalar)
-        """
-        # 인접 픽셀 차이로 edge magnitude 계산 (채널 평균)
-        dx = (image[:, :, :, 1:] - image[:, :, :, :-1]).pow(2).mean(dim=1)  # [B, H, W-1]
-        dy = (image[:, :, 1:, :] - image[:, :, :-1, :]).pow(2).mean(dim=1)  # [B, H-1, W]
-
-        # 크기 맞추기 (H-1, W-1)
-        dx = dx[:, :-1, :]   # [B, H-1, W-1]
-        dy = dy[:, :, :-1]   # [B, H-1, W-1]
-
-        edge_mag = dx + dy  # [B, H-1, W-1], sqrt 생략 (확률 분포에서 상대 비율만 필요)
-
-        # Spatial probability distribution
-        B = edge_mag.shape[0]
-        edge_flat = edge_mag.view(B, -1)  # [B, N]
-        edge_prob = edge_flat / (edge_flat.sum(dim=1, keepdim=True) + 1e-8)
-
-        # Spatial entropy
-        entropy = -(edge_prob * torch.log(edge_prob + 1e-8)).sum(dim=1)  # [B]
-        self._last_edge_entropy = entropy.mean().item()
-
-        # Margin: entropy가 target 이하이면 loss = 0
-        edge_loss = torch.clamp(entropy - self.args.edge_target_entropy, min=0)
-
-        return edge_loss.mean()
-
-    # ------------------------------------------------------------------
-    # Stage Update
-    # ------------------------------------------------------------------
-
-    def stage_update(self, latent, labels, optimizer, iteration,
-                     stage_idx, resolution):
-        """
-        한 iteration의 업데이트를 수행합니다.
-
-        Args:
-            latent: [B, 3, res, res] - 최적화 대상 (항상 RGB 3ch)
-            labels: [B] - class labels
-            optimizer: Adam optimizer
-            iteration: 현재 iteration (stage 내 로컬)
-            stage_idx: 현재 stage 인덱스
-            resolution: 현재 latent 해상도
-        Returns:
-            metrics: dict
-        """
-        args = self.args
+    def _update(self, latent, labels, optimizer, stage, iteration):
         optimizer.zero_grad()
-        self.bn_matcher.clear()
-
-        # Latent -> 224x224 image
+        self.bn_matcher.losses.clear()
         image = self._latent_to_image(latent)
+        self._select_anchors(image, labels, stage, iteration)
+        logits = self.teacher_model(self._random_jitter(image))
+        classification = F.cross_entropy(logits, labels)
+        bn = self.bn_matcher.compute_loss()
+        self.bn_matcher.losses.clear()
+        variation = ((latent[:, :, 1:, :] - latent[:, :, :-1, :]).abs().mean()
+                     + (latent[:, :, :, 1:] - latent[:, :, :, :-1]).abs().mean())
+        compactness, area = self._activation_losses(labels, stage, iteration)
+        loss = (0.3 * classification + bn + 0.3 * variation
+                + 0.5 * area + 0.1 * compactness + 0.5 * latent.square().mean())
+        loss.backward()
 
-        # Jitter (224x224에서 적용)
-        aug_image = self._random_jitter(image, padding=args.jitter_padding)
+        if stage > 0:
+            self._run_cam_erasing(latent, labels, logits)
 
-        # Teacher forward (BN stats 수집)
-        output = self.teacher_model(aug_image)
-
-        # Losses
-        onehot_loss = self.criterion(output, labels)
-        bn_loss = self.bn_matcher.compute_loss()
-
-        tv_loss = torch.zeros(1, device=self.device)
-        if args.lambda_tv > 0:
-            diff_h = (latent[:, :, 1:, :] - latent[:, :, :-1, :]).abs().mean()
-            diff_w = (latent[:, :, :, 1:] - latent[:, :, :, :-1]).abs().mean()
-            tv_loss = diff_h + diff_w
-
-        cam_loss = torch.zeros(1, device=self.device)
-        if args.lambda_cam > 0:
-            cam_loss = self.compute_cam_compactness_loss(labels)
-
-        cam_compact_loss = torch.zeros(1, device=self.device)
-        if args.lambda_cam_compact > 0:
-            cam_compact_loss = self.compute_cam_compact_loss(labels)
-
-        edge_loss = torch.zeros(1, device=self.device)
-        if args.lambda_edge > 0:
-            edge_loss = self.compute_edge_concentration_loss(image)
-
-        # L2 regularization: latent 값이 커지는 것을 억제하여 tanh 포화 방지
-        l2_loss = latent.pow(2).mean()
-
-        # ── Backward pass 1: main losses (단일 teacher forward graph) ──
-        main_loss = (args.lambda_onehot * onehot_loss
-                     + args.lambda_bn * bn_loss
-                     + args.lambda_tv * tv_loss
-                     + args.lambda_cam * cam_loss
-                     + args.lambda_cam_compact * cam_compact_loss
-                     + args.lambda_edge * edge_loss
-                     + args.lambda_l2 * l2_loss)
-
-        main_loss.backward()
-
-        # ── Backward pass 2: Shape Shuffle Loss (독립 graph) ──
-        # 셔플된 이미지에 대한 teacher confidence를 최소화하여
-        # 공간적으로 응집된 객체 형성을 유도.
-        shape_loss = torch.zeros(1, device=self.device)
-        if args.use_shape_shuffle and args.lambda_shape > 0:
-            image_shuffle = self._latent_to_image(latent)
-            shuffled = patch_shuffle(image_shuffle, patch_size=args.patch_size)
-
-            self.bn_matcher.enabled = False
-            output_shuffled = self.teacher_model(shuffled)
-            self.bn_matcher.enabled = True
-
-            # 셔플된 이미지의 max confidence를 최소화
-            shape_loss = F.softmax(output_shuffled, dim=1).max(1)[0].mean()
-            (args.lambda_shape * shape_loss).backward()
-
-        total_loss = (main_loss.detach()
-                      + args.lambda_shape * shape_loss.detach())
-
-        # Gradient clipping (NaN-safe)
-        grad_norm = 0.0
-        if latent.grad is not None:
-            grad_norm = latent.grad.norm().item()
-            if not np.isfinite(grad_norm):
-                # NaN/Inf gradient → 이번 step을 버림
+        with torch.no_grad():
+            grad_norm = latent.grad.norm()
+            if not grad_norm.isfinite():
                 latent.grad.zero_()
-                grad_norm = 0.0
-            elif grad_norm > 1.0:
-                latent.grad.mul_(1.0 / grad_norm)
-
+            elif grad_norm > 1:
+                latent.grad.mul_(1 / grad_norm)
         optimizer.step()
 
-        # tanh가 soft clamp 역할을 하므로 별도의 clamp/rescaling 불필요
-
-        # 로깅
-        if iteration % args.log_interval == 0:
-            gt = labels.data.cpu().numpy()
-            d_acc = np.mean(np.argmax(output.data.cpu().numpy(), axis=1) == gt)
-            shape_str = ""
-            if args.use_shape_shuffle and args.lambda_shape > 0:
-                shape_str = f"Shape: {shape_loss.item():.4f} | "
-            print(f"[Stage{stage_idx} "
-                  f"Iter {iteration:05d}] "
-                  f"Loss: {total_loss.item():.4f} | "
-                  f"OneHot: {onehot_loss.item():.4f} | "
-                  f"BN: {bn_loss.item():.4f} | "
-                  f"TV: {tv_loss.item():.4f} | "
-                  f"CAM: {cam_loss.item():.4f}(H={getattr(self, '_last_cam_entropy', 0):.2f}) | "
-                  f"CCompact: {cam_compact_loss.item():.4f} | "
-                  f"Edge: {edge_loss.item():.4f}(H={getattr(self, '_last_edge_entropy', 0):.2f}) | "
-                  f"{shape_str}"
-                  f"L2: {l2_loss.item():.4f} | "
-                  f"Grad: {grad_norm:.6f} | "
-                  f"Acc: {100*d_acc:.1f}%")
-
-        return {
-            'total': total_loss.item(),
-            'onehot': onehot_loss.item(),
-            'bn': bn_loss.item(),
-            'tv': tv_loss.item(),
-            'cam': cam_loss.item(),
-            'cam_compact': cam_compact_loss.item(),
-            'edge': edge_loss.item(),
-            'shape': shape_loss.item(),
-            'l2': l2_loss.item(),
-            'grad': grad_norm,
-            'cam_entropy': getattr(self, '_last_cam_entropy', 0.0),
-        }
-
-    # ------------------------------------------------------------------
-    # Main Optimization Loop
-    # ------------------------------------------------------------------
-
-    def _set_seed(self, seed):
-        """모든 RNG(seed)를 고정한다.
-
-        cudnn deterministic까지 켜서 conv 연산의 비결정성도 최대한 제거한다
-        (속도는 다소 느려질 수 있다).
-        """
-        import random
-        random.seed(seed)
-        np.random.seed(seed)
-        torch.manual_seed(seed)
-        if torch.cuda.is_available():
-            torch.cuda.manual_seed_all(seed)
+    def generate_batch(self, batch_index, output_dir):
+        start = batch_index * self.args.batch_size
+        labels = self.labels[start:start + self.args.batch_size].to(self.device)
+        seed = self.args.seed + batch_index
+        torch.manual_seed(seed % TORCH_SEED_RANGE)
+        if self.device.type == 'cuda':
             torch.backends.cudnn.deterministic = True
             torch.backends.cudnn.benchmark = False
-        self._shape_shuffle_gen = torch.Generator(device=self.device)
-        self._shape_shuffle_gen.manual_seed(seed + 30011)
-        if (getattr(self.args, 'model_name', None) == 'resnet18'
-                and float(getattr(
-                    self.args, 'lambda_crop_consistency', 0.0)) > 0):
-            self._crop_consistency_gen = torch.Generator(device=self.device)
-            self._crop_consistency_gen.manual_seed(seed + 50021)
-        print(f"  [Seed] 모든 RNG seed 고정: {seed} (cudnn.deterministic=True)")
+        self._erase_jitter_gen = torch.Generator(device=self.device).manual_seed(
+            (seed + 10007) % TORCH_SEED_RANGE
+        )
+        self._anchors = None
 
-    def _create_labels(self, batch_idx):
-        """Create one batch of labels.
-
-        Subclasses may override this hook to provide a deterministic schedule.
-        The default preserves the original fixed-class/random behavior.
-        """
-        args = self.args
-        if args.target_class >= 0:
-            return torch.full(
-                (args.batch_size,), args.target_class,
-                dtype=torch.long, device=self.device)
-        return torch.randint(
-            0, args.num_classes, (args.batch_size,), device=self.device)
-
-    def optimize(self, batch_idx=0):
-        """
-        Coarse-to-Fine 최적화 루프.
-
-        Stage 전환 시:
-          - 해상도 변경: bilinear upsample
-          - Optimizer: 매 stage 리셋
-
-        Optional args:
-          - args.lr_per_stage: stage별 LR list. 미지정 시 args.lr 사용.
-          - args.save_stage0_state: Stage 0 종료 + transition 후 latent/labels 저장.
-          - args.load_stage0_state: Stage 0 skip, 저장된 state에서 Stage 1부터 시작.
-        """
-        args = self.args
-
-        # ----------------------------------------------------------
-        # Seed 고정 (실험 재현성: 두 run의 초기 latent/jitter 시퀀스를 동일하게)
-        # batch마다 다른 seed를 쓰되, A/B 두 run은 동일 batch에서 동일 seed.
-        # ----------------------------------------------------------
-        seed = getattr(args, 'seed', None)
-        if seed is not None:
-            self._set_seed(seed + batch_idx)
-
-        # ----------------------------------------------------------
-        # Stage 0 state load (지정된 경우 Stage 0 skip)
-        # ----------------------------------------------------------
-        load_path = getattr(args, 'load_stage0_state', None)
-        start_stage_idx = 0
-
-        if load_path is not None:
-            ckpt_path = self._stage_state_path(load_path, batch_idx)
-            if not os.path.isfile(ckpt_path):
-                raise FileNotFoundError(
-                    f"--load_stage0_state='{ckpt_path}' 파일이 없습니다. "
-                    f"먼저 --save_stage0_state로 저장하세요."
-                )
-            print(f"\n  [Stage 0 Load] {ckpt_path}")
-            ckpt = torch.load(ckpt_path, map_location=self.device)
-            latent = ckpt['latent'].to(self.device).detach().clone()
-            latent.requires_grad_(True)
-            labels = ckpt['labels'].to(self.device)
-            start_stage_idx = ckpt.get('next_stage_idx', 1)
-            print(f"    latent: {tuple(latent.shape)}, labels: {tuple(labels.shape)}, "
-                  f"resume from stage {start_stage_idx}")
-
-            # 로드된 latent 해상도가 해당 stage의 첫 해상도와 일치하는지 검증
-            expected_res = self.stages[start_stage_idx][0]
-            if latent.shape[-1] != expected_res:
-                raise ValueError(
-                    f"Loaded latent resolution {latent.shape[-1]} != "
-                    f"stage {start_stage_idx} resolution {expected_res}. "
-                    f"Stage 설정이 저장 당시와 다를 수 있습니다."
-                )
-        else:
-            # Labels 초기화 (전 stage 공유). Subclass가 balanced schedule 등으로
-            # 교체할 수 있도록 hook을 통한다.
-            labels = self._create_labels(batch_idx)
-
-            # 첫 stage의 latent 초기화 (항상 RGB 3ch)
-            first_res = self.stages[0][0]
-
-            latent = torch.randn(
-                args.batch_size, 3, first_res, first_res,
-                device=self.device
-            )
-            latent.requires_grad_(True)
-
-        loss_history = []
-        total_start_time = time.time()
-
-        for stage_idx, (resolution, num_iters) in enumerate(self.stages):
-            # Stage 0 load 시 이미 완료된 stage는 skip
-            if stage_idx < start_stage_idx:
-                continue
-
-            stage_start_time = time.time()
-
-            # Stage별 LR 결정
-            lr_per_stage = getattr(args, 'lr_per_stage', None)
-            if lr_per_stage is not None and stage_idx < len(lr_per_stage):
-                stage_lr = lr_per_stage[stage_idx]
-            else:
-                stage_lr = args.lr
-
-            print(f"\n{'=' * 70}")
-            print(f"  Stage {stage_idx}: latent {resolution}x{resolution} (RGB)"
-                  f" -> image {args.img_size}x{args.img_size}")
-            print(f"  Iterations: {num_iters}")
-            print(f"  LR: {stage_lr}")
-            print(f"  lambda_onehot={args.lambda_onehot}, lambda_bn={args.lambda_bn}, "
-                  f"lambda_tv={args.lambda_tv}")
-            print(f"  Soft clamp: tanh_scale={args.tanh_scale}")
-            print(f"{'=' * 70}\n")
-
-            # Stage별 optimizer 생성
-            optimizer = torch.optim.Adam([latent], lr=stage_lr)
-
-            # LR scheduler
-            if args.lr_schedule == 'cosine':
-                eta_min = stage_lr * args.lr_min_ratio
-                scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-                    optimizer, T_max=num_iters, eta_min=eta_min
-                )
-            else:
-                scheduler = None
-
-            # BN loss early stopping 상태
-            best_bn_loss = float('inf')
-            bn_no_improve_count = 0
-
-            for iteration in range(num_iters):
-                metrics = self.stage_update(
-                    latent, labels, optimizer,
-                    iteration, stage_idx, resolution
-                )
-                metrics['stage'] = stage_idx
-                metrics['resolution'] = resolution
-                metrics['iteration'] = iteration
-                loss_history.append(metrics)
-
-                if scheduler is not None:
-                    scheduler.step()
-
-                # BN loss early stopping 체크
-                if args.bn_patience > 0:
-                    current_bn = metrics.get('bn', float('inf'))
-                    if current_bn < best_bn_loss - 1e-4:
-                        best_bn_loss = current_bn
-                        bn_no_improve_count = 0
-                    else:
-                        bn_no_improve_count += 1
-
-                    if bn_no_improve_count >= args.bn_patience:
-                        print(f"\n  [Early Stop] Stage {stage_idx}: BN loss "
-                              f"{best_bn_loss:.4f}에서 {args.bn_patience} iter 동안 "
-                              f"개선 없음 (iter {iteration}/{num_iters})")
-                        break
-
-                # 시각화
-                if iteration > 0 and iteration % args.vis_interval == 0:
-                    self._save_stage_visualization(latent, labels, stage_idx,
-                                                   resolution, iteration)
-
-            # Stage 종료
-            stage_elapsed = time.time() - stage_start_time
-            print(f"\n  Stage {stage_idx} 완료 ({stage_elapsed:.1f}s)")
-
-            self._save_stage_visualization(latent, labels, stage_idx,
-                                           resolution, num_iters)
-
-            # ----------------------------------------------------------
-            # 다음 stage로 전환
-            # ----------------------------------------------------------
-            if stage_idx < len(self.stages) - 1:
-                next_res = self.stages[stage_idx + 1][0]
-                noise_sigma = args.stage_transition_noise
-
+        resolution = self.stages[0][0]
+        latent = torch.randn(len(labels), 3, resolution, resolution, device=self.device)
+        lr = self.profile.learning_rate
+        for stage, (resolution, iterations) in enumerate(self.stages):
+            if stage:
                 with torch.no_grad():
-                    latent_data = latent.data.clone()
-
-                    # Stage 전환 noise 추가
-                    if noise_sigma > 0:
-                        latent_data += torch.randn_like(latent_data) * noise_sigma
-                        print(f"  Stage 전환 noise 추가 (sigma={noise_sigma})")
-
-                    # 해상도 변경
-                    if resolution != next_res:
-                        latent_data = F.interpolate(
-                            latent_data, size=next_res, mode='bilinear',
-                            align_corners=False
-                        )
-                        print(f"  Latent upsample: {resolution}x{resolution} -> "
-                              f"{next_res}x{next_res}")
-
-                latent = latent_data.requires_grad_(True)
-
-                # Stage 0 state 저장 (Stage 1 디버깅용)
-                # 저장 시점: transition(noise + upsample) 완료 후, Stage 1 진입 직전
-                save_path = getattr(args, 'save_stage0_state', None)
-                if save_path is not None and stage_idx == 0:
-                    out_path = self._stage_state_path(save_path, batch_idx)
-                    out_dir = os.path.dirname(out_path)
-                    if out_dir:
-                        os.makedirs(out_dir, exist_ok=True)
-                    torch.save({
-                        'latent': latent.detach().cpu(),
-                        'labels': labels.cpu(),
-                        'next_stage_idx': stage_idx + 1,
-                        'resolution': next_res,
-                        'batch_idx': batch_idx,
-                    }, out_path)
-                    print(f"  [Stage 0 Save] {out_path}")
-
-        total_elapsed = time.time() - total_start_time
-        print(f"\n{'=' * 70}")
-        print(f"  전체 최적화 완료! 총 소요 시간: {total_elapsed:.1f}s")
-        print(f"{'=' * 70}")
-
-        # 최종 결과 저장
-        self._save_final_results(latent, labels, batch_idx)
-        self._save_loss_history(loss_history, batch_idx)
-
-        return loss_history
-
-    # ------------------------------------------------------------------
-    # 저장 함수
-    # ------------------------------------------------------------------
-
-    @staticmethod
-    def _stage_state_path(base_path, batch_idx):
-        """base_path의 확장자 앞에 _batch{idx}를 삽입해 batch별 경로 생성."""
-        stem, ext = os.path.splitext(base_path)
-        if not ext:
-            ext = '.pt'
-        return f"{stem}_batch{batch_idx}{ext}"
-
-    def _normalize_for_save(self, images):
-        """이미지를 [0, 1] 범위로 변환하여 저장용으로 준비."""
-        images = images.detach().cpu()
-
-        if not self.args.no_input_normalize:
-            # 정규화 모드: 역정규화하여 원래 [0,1] 픽셀 값으로 복원
-            mean = self.norm_mean.cpu()
-            std = self.norm_std.cpu()
-            images = images * std + mean
-            images = images.clamp(0, 1)
-            return images
-
-        # 기존 방식: min-max normalization
-        B = images.shape[0]
-        for i in range(B):
-            img_min = images[i].min()
-            img_max = images[i].max()
-            if img_max - img_min > 1e-8:
-                images[i] = (images[i] - img_min) / (img_max - img_min)
-            else:
-                images[i] = images[i] * 0
-        return images
-
-    def _final_image_for_save(self, latent):
-        """Subclass가 실제 학습 데이터로 저장할 view를 선택하는 hook."""
-        return self._latent_to_image(latent)
-
-    def _save_stage_visualization(self, latent, labels, stage_idx, resolution,
-                                  iteration):
-        """Stage 진행 중 시각화 저장."""
-        stage_dir = os.path.join(
-            self.args.output_dir,
-            f'stage{stage_idx}_{resolution}x{resolution}'
-        )
-        os.makedirs(stage_dir, exist_ok=True)  # paired 모드 등 동적 output_dir 대비
-
-        # 1. Latent 직접 시각화 (저해상도)
-        latent_vis = self._normalize_for_save(latent)
-        save_image(latent_vis, os.path.join(stage_dir, f'latent_iter{iteration:05d}.png'),
-                   nrow=8, padding=2)
-
-        # 2. Upsampled 224x224 이미지 시각화
-        with torch.no_grad():
-            image = self._latent_to_image(latent)
-        image_vis = self._normalize_for_save(image)
-        save_image(image_vis, os.path.join(stage_dir, f'image_iter{iteration:05d}.png'),
-                   nrow=8, padding=2)
-
-        print(f"  -> 시각화 저장: {stage_dir}/iter{iteration:05d}")
-
-        # CAM heatmap overlay 저장 (실험 모드)
-        if getattr(self.args, 'save_cam_vis', False):
-            self._save_cam_visualization(latent, labels, stage_idx,
-                                         resolution, iteration)
-
-    @staticmethod
-    def _colorize_cam(cam):
-        """[0,1] 정규화된 CAM [B,H,W]을 jet-like RGB heatmap [B,3,H,W]로 변환."""
-        c = cam.unsqueeze(1)  # [B,1,H,W]
-        r = torch.clamp(1.5 - torch.abs(4.0 * c - 3.0), 0.0, 1.0)
-        g = torch.clamp(1.5 - torch.abs(4.0 * c - 2.0), 0.0, 1.0)
-        b = torch.clamp(1.5 - torch.abs(4.0 * c - 1.0), 0.0, 1.0)
-        return torch.cat([r, g, b], dim=1)  # [B,3,H,W]
-
-    def _compute_cam_overlay(self, image, labels, alpha):
-        """주어진 이미지에 대해 clean forward로 CAM을 구해 overlay/heat를 만든다.
-
-        Args:
-            image: [B,3,H,W] teacher 입력 (정규화 공간)
-            labels: [B]
-            alpha: overlay blend 비율
-        Returns:
-            overlay: [B,3,H,W] cpu [0,1]  (이미지 위 CAM overlay)
-            heat:    [B,3,H,W] cpu [0,1]  (CAM heatmap 단독)
-            entropy: float                (CAM spatial entropy, 활성 퍼짐 정도)
-        """
-        self.bn_matcher.enabled = False        # BN 통계 수집 방지
-        with torch.no_grad():
-            _ = self.teacher_model(image)                  # hook이 _cam_features 채움
-            cam = self._get_cam_heatmap(labels)            # [B, hf, wf] (relu됨)
-
-            B = cam.shape[0]
-            cam_flat = cam.view(B, -1)
-            # 활성 퍼짐 정도(entropy): 확률분포로 보고 -sum(p log p)
-            prob = cam_flat / (cam_flat.sum(dim=1, keepdim=True) + 1e-8)
-            entropy = -(prob * torch.log(prob + 1e-8)).sum(dim=1).mean().item()
-            # 시각화용 per-image min-max 정규화 [0,1]
-            cmin = cam_flat.min(dim=1, keepdim=True).values
-            cmax = cam_flat.max(dim=1, keepdim=True).values
-            cam_norm = ((cam_flat - cmin) / (cmax - cmin + 1e-8)).view_as(cam)
-            cam_up = F.interpolate(
-                cam_norm.unsqueeze(1), size=image.shape[-1],
-                mode='bilinear', align_corners=False
-            ).squeeze(1)  # [B, H, W]
-        self.bn_matcher.enabled = True
-
-        image_vis = self._normalize_for_save(image)        # [B,3,H,W] cpu [0,1]
-        heat = self._colorize_cam(cam_up).cpu()            # [B,3,H,W]
-        overlay = ((1.0 - alpha) * image_vis + alpha * heat).clamp(0, 1)
-        return overlay, heat, entropy
-
-    def _save_cam_visualization(self, latent, labels, stage_idx, resolution,
-                                iteration):
-        """clean forward의 CAM heatmap을 현재 이미지 위에 overlay하여 저장한다."""
-        args = self.args
-        cam_dir = os.path.join(
-            args.output_dir,
-            f'stage{stage_idx}_{resolution}x{resolution}', 'cam'
-        )
-        os.makedirs(cam_dir, exist_ok=True)
-        alpha = getattr(args, 'cam_vis_alpha', 0.5)
-
-        # clean 이미지의 CAM overlay
-        with torch.no_grad():
-            image = self._latent_to_image(latent)
-        overlay, heat, ent_clean = self._compute_cam_overlay(image, labels, alpha)
-        save_image(overlay, os.path.join(cam_dir, f'camoverlay_iter{iteration:05d}.png'),
-                   nrow=8, padding=2)
-        save_image(heat, os.path.join(cam_dir, f'camheat_iter{iteration:05d}.png'),
-                   nrow=8, padding=2)
-
-        print(
-            f"  -> CAM 시각화 저장: {cam_dir}/iter{iteration:05d} "
-            f"(H_clean={ent_clean:.3f})")
-
-    def _save_final_results(self, latent, labels, batch_idx=0):
-        """최종 합성 이미지를 저장."""
-        args = self.args
-        final_dir = os.path.join(args.output_dir, 'final')
-        os.makedirs(final_dir, exist_ok=True)
+                    latent = latent + 0.02 * torch.randn_like(latent)
+                    latent = F.interpolate(latent, size=resolution, mode='bilinear', align_corners=False)
+            latent.requires_grad_(True)
+            optimizer = torch.optim.Adam([latent], lr=lr)
+            scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, iterations, eta_min=lr * 0.01)
+            print(f'  Stage {stage + 1}/{len(self.stages)}: {resolution}x{resolution}, {iterations} steps', flush=True)
+            for iteration in range(iterations):
+                self._update(latent, labels, optimizer, stage, iteration)
+                scheduler.step()
 
         with torch.no_grad():
-            image = self._final_image_for_save(latent)
-
-        # 그리드 저장
-        image_vis = self._normalize_for_save(image)
-        save_image(image_vis, os.path.join(final_dir, f'final_grid_batch{batch_idx:04d}.png'),
-                   nrow=8, padding=2)
-
-        # 개별 이미지 저장
-        labels_np = labels.cpu().numpy()
-        offset = batch_idx * args.batch_size
-        for i in range(image_vis.shape[0]):
-            global_idx = offset + i
-            filename = f"synthetic_class{labels_np[i]:04d}_img{global_idx:06d}.png"
-            filepath = os.path.join(final_dir, filename)
-            save_image(image_vis[i], filepath)
-
-        print(f"  -> 최종 이미지 {image_vis.shape[0]}장 저장: {final_dir} "
-              f"(img{offset:06d}~{offset + image_vis.shape[0] - 1:06d})")
-
-        # Latent도 저장 (재사용 가능)
-        torch.save({
-            'latent': latent.data.cpu(),
-            'labels': labels.cpu(),
-            'stages': self.stages,
-            'metadata': {
-                'model_name': args.model_name,
-                'img_size': args.img_size,
-                'batch_size': args.batch_size,
-                'num_classes': args.num_classes,
-                'batch_idx': batch_idx,
-            }
-        }, os.path.join(final_dir, f'latent_checkpoint_batch{batch_idx:04d}.pt'))
-
-    def _save_loss_history(self, loss_history, batch_idx=0):
-        """Loss history를 텍스트 파일로 저장."""
-        loss_path = os.path.join(self.args.output_dir, f'loss_history_batch{batch_idx:04d}.txt')
-        with open(loss_path, 'w') as f:
-            f.write("stage\tresolution\titeration\ttotal\tonehot\tbn\ttv\tcam\t"
-                    "shape\tedge\tgrad\tcam_entropy\n")
-            for m in loss_history:
-                f.write(f"{m['stage']}\t{m['resolution']}\t{m['iteration']}\t"
-                        f"{m['total']:.6f}\t{m['onehot']:.6f}\t"
-                        f"{m['bn']:.6f}\t{m.get('tv', 0.0):.6f}\t"
-                        f"{m.get('cam', 0.0):.6f}\t{m.get('shape', 0.0):.6f}\t"
-                        f"{m.get('edge', 0.0):.6f}\t"
-                        f"{m['grad']:.6f}\t"
-                        f"{m.get('cam_entropy', 0.0):.6f}\n")
-        print(f"  -> Loss history 저장: {loss_path}")
+            for index, (pixels, label) in enumerate(zip(self._pixels(latent).cpu(), labels.tolist()), start):
+                save_image(pixels, output_dir / f'synthetic_class{label:04d}_img{index:06d}.png')
+        self._cam_features = None

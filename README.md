@@ -1,19 +1,14 @@
 # ShapeQ
 
-ShapeQ synthesizes labeled images from a pretrained image classifier without
-access to its training images. It refines image latents at progressively
-higher resolutions using target classes and the teacher's batch normalization
-statistics. It also supports shape objectives and class activation map (CAM)
-erasing during generation.
+ShapeQ generates class-balanced synthetic images from a pretrained teacher
+without access to its training images. It combines coarse-to-fine latent
+optimization, activation concentration, and CAM-guided erasing.
 
 ![Overview of ShapeQ](fig/ShapeQ.png)
 
-## Prerequisites
+## Installation
 
-- Python 3.12
-- PyTorch and torchvision
-
-Clone the repository and install the dependencies in a virtual environment.
+Clone the repository and install the dependencies with Python 3.12.
 
 ```bash
 git clone https://github.com/snudm-starlab/ShapeQ.git
@@ -23,41 +18,19 @@ source .venv/bin/activate
 python -m pip install -r requirements.txt
 ```
 
-The ImageNet example downloads the ResNet-18 weights on first use if they
-are missing from the model cache. See the installation guide for CUDA and
-teacher checkpoint setup. [Installation guide](docs/installation.rst)
+## Generate images
 
-## Usage
-
-Generate four ImageNet images for class 281 from the repository root.
+Generate one image for each of the **1,000 ImageNet classes** using a
+ResNet-18 teacher.
 
 ```bash
-python src/shapeq.py \
-  --dataset imagenet --model_name resnet18 --target_class 281 \
-  --resolutions 84,140,224 --iters_per_stage 2,2,3 \
-  --batch_size 4 --total_images 4 --seed 0 \
-  --save_cam_vis --output_dir outputs/shapeq/quickstart
+python src/shapeq.py --dataset imagenet --model_name resnet18 \
+  --images_per_class 1 --output_dir outputs/shapeq-imagenet
 ```
 
-The individual images are saved in `outputs/shapeq/quickstart/final/`.
-The run directory also contains CAM previews and a loss history.
-[Quick Start](docs/quickstart.rst)
+Set `--images_per_class N` to generate `N` images for every class. The command
+writes individual PNGs to `outputs/shapeq-imagenet/final/`, with the class ID
+in each filename. The first run downloads the teacher weights if needed.
 
-## Code Description
-
-```text
-ShapeQ/
-├── src/
-│   ├── shapeq.py                 # Image generation entry point
-│   ├── shapeq_adaptive/          # Shape objectives, CAM erasing, and diagnostics
-│   ├── scripts/adaptive_erase/   # Generation and diagnostic launchers
-│   └── make_pickle.py            # Image and label export
-├── docs/                         # Sphinx documentation
-└── fig/                          # Overview figure
-```
-
-## Documentation
-
-The Sphinx documentation covers generation presets, reproducible experiments,
-and command-line options. [Documentation index](docs/index.rst) ·
-[Local HTML build](docs/installation.rst#build-the-documentation)
+For teacher checkpoints, dataset support, and generation settings, see the
+[ShapeQ documentation](docs/index.rst).

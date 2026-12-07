@@ -3,11 +3,6 @@
     Original paper: 'Deep Residual Learning for Image Recognition,' https://arxiv.org/abs/1512.03385.
 """
 
-__all__ = ['ResNet', 'resnet10', 'resnet12', 'resnet14', 'resnetbc14b', 'resnet16', 'resnet18_wd4', 'resnet18_wd2',
-           'resnet18_w3d4', 'resnet18', 'resnet26', 'resnetbc26b', 'resnet34', 'resnetbc38b', 'resnet50', 'resnet50b',
-           'resnet101', 'resnet101b', 'resnet152', 'resnet152b', 'resnet200', 'resnet200b', 'ResBlock', 'ResBottleneck',
-           'ResUnit', 'ResInitBlock']
-
 import os
 import torch.nn as nn
 import torch.nn.init as init
@@ -275,7 +270,6 @@ class ResNet(nn.Module):
 def get_resnet(blocks,
                bottleneck=None,
                conv1_stride=True,
-               width_scale=1.0,
                model_name=None,
                pretrained=False,
                root=os.path.join("~", ".torch", "models"),
@@ -291,8 +285,6 @@ def get_resnet(blocks,
         Whether to use a bottleneck or simple block in units.
     conv1_stride : bool, default True
         Whether to use stride in the first or the second convolution layer in units.
-    width_scale : float, default 1.0
-        Scale factor for width of layers.
     model_name : str or None, default None
         Model name for loading pretrained model.
     pretrained : bool, default False
@@ -303,41 +295,12 @@ def get_resnet(blocks,
     if bottleneck is None:
         bottleneck = (blocks >= 50)
 
-    if blocks == 10:
-        layers = [1, 1, 1, 1]
-    elif blocks == 12:
-        layers = [2, 1, 1, 1]
-    elif blocks == 14 and not bottleneck:
-        layers = [2, 2, 1, 1]
-    elif (blocks == 14) and bottleneck:
-        layers = [1, 1, 1, 1]
-    elif blocks == 16:
-        layers = [2, 2, 2, 1]
-    elif blocks == 18:
+    if blocks == 18:
         layers = [2, 2, 2, 2]
-    elif (blocks == 26) and not bottleneck:
-        layers = [3, 3, 3, 3]
-    elif (blocks == 26) and bottleneck:
-        layers = [2, 2, 2, 2]
-    elif blocks == 34:
-        layers = [3, 4, 6, 3]
-    elif (blocks == 38) and bottleneck:
-        layers = [3, 3, 3, 3]
     elif blocks == 50:
         layers = [3, 4, 6, 3]
-    elif blocks == 101:
-        layers = [3, 4, 23, 3]
-    elif blocks == 152:
-        layers = [3, 8, 36, 3]
-    elif blocks == 200:
-        layers = [3, 24, 36, 3]
     else:
-        raise ValueError("Unsupported ResNet with number of blocks: {}".format(blocks))
-
-    if bottleneck:
-        assert (sum(layers) * 3 + 2 == blocks)
-    else:
-        assert (sum(layers) * 2 + 2 == blocks)
+        raise ValueError(f'Unsupported ResNet depth: {blocks}')
 
     init_block_channels = 64
     channels_per_layers = [64, 128, 256, 512]
@@ -347,11 +310,6 @@ def get_resnet(blocks,
         channels_per_layers = [ci * bottleneck_factor for ci in channels_per_layers]
 
     channels = [[ci] * li for (ci, li) in zip(channels_per_layers, layers)]
-
-    if width_scale != 1.0:
-        channels = [[int(cij * width_scale) if (i != len(channels) - 1) or (j != len(ci) - 1) else cij
-                     for j, cij in enumerate(ci)] for i, ci in enumerate(channels)]
-        init_block_channels = int(init_block_channels * width_scale)
 
     net = ResNet(
         channels=channels,
@@ -372,126 +330,6 @@ def get_resnet(blocks,
     return net
 
 
-def resnet10(**kwargs):
-    """
-    ResNet-10 model from 'Deep Residual Learning for Image Recognition,' https://arxiv.org/abs/1512.03385.
-    It's an experimental model.
-
-    Parameters:
-    ----------
-    pretrained : bool, default False
-        Whether to load the pretrained weights for model.
-    root : str, default '~/.torch/models'
-        Location for keeping the model parameters.
-    """
-    return get_resnet(blocks=10, model_name="resnet10", **kwargs)
-
-
-def resnet12(**kwargs):
-    """
-    ResNet-12 model from 'Deep Residual Learning for Image Recognition,' https://arxiv.org/abs/1512.03385.
-    It's an experimental model.
-
-    Parameters:
-    ----------
-    pretrained : bool, default False
-        Whether to load the pretrained weights for model.
-    root : str, default '~/.torch/models'
-        Location for keeping the model parameters.
-    """
-    return get_resnet(blocks=12, model_name="resnet12", **kwargs)
-
-
-def resnet14(**kwargs):
-    """
-    ResNet-14 model from 'Deep Residual Learning for Image Recognition,' https://arxiv.org/abs/1512.03385.
-    It's an experimental model.
-
-    Parameters:
-    ----------
-    pretrained : bool, default False
-        Whether to load the pretrained weights for model.
-    root : str, default '~/.torch/models'
-        Location for keeping the model parameters.
-    """
-    return get_resnet(blocks=14, model_name="resnet14", **kwargs)
-
-
-def resnetbc14b(**kwargs):
-    """
-    ResNet-BC-14b model from 'Deep Residual Learning for Image Recognition,' https://arxiv.org/abs/1512.03385.
-    It's an experimental model (bottleneck compressed).
-
-    Parameters:
-    ----------
-    pretrained : bool, default False
-        Whether to load the pretrained weights for model.
-    root : str, default '~/.torch/models'
-        Location for keeping the model parameters.
-    """
-    return get_resnet(blocks=14, bottleneck=True, conv1_stride=False, model_name="resnetbc14b", **kwargs)
-
-
-def resnet16(**kwargs):
-    """
-    ResNet-16 model from 'Deep Residual Learning for Image Recognition,' https://arxiv.org/abs/1512.03385.
-    It's an experimental model.
-
-    Parameters:
-    ----------
-    pretrained : bool, default False
-        Whether to load the pretrained weights for model.
-    root : str, default '~/.torch/models'
-        Location for keeping the model parameters.
-    """
-    return get_resnet(blocks=16, model_name="resnet16", **kwargs)
-
-
-def resnet18_wd4(**kwargs):
-    """
-    ResNet-18 model with 0.25 width scale from 'Deep Residual Learning for Image Recognition,'
-    https://arxiv.org/abs/1512.03385. It's an experimental model.
-
-    Parameters:
-    ----------
-    pretrained : bool, default False
-        Whether to load the pretrained weights for model.
-    root : str, default '~/.torch/models'
-        Location for keeping the model parameters.
-    """
-    return get_resnet(blocks=18, width_scale=0.25, model_name="resnet18_wd4", **kwargs)
-
-
-def resnet18_wd2(**kwargs):
-    """
-    ResNet-18 model with 0.5 width scale from 'Deep Residual Learning for Image Recognition,'
-    https://arxiv.org/abs/1512.03385. It's an experimental model.
-
-    Parameters:
-    ----------
-    pretrained : bool, default False
-        Whether to load the pretrained weights for model.
-    root : str, default '~/.torch/models'
-        Location for keeping the model parameters.
-    """
-    return get_resnet(blocks=18, width_scale=0.5, model_name="resnet18_wd2", **kwargs)
-
-
-def resnet18_w3d4(**kwargs):
-    """
-    ResNet-18 model with 0.75 width scale from 'Deep Residual Learning for Image Recognition,'
-    https://arxiv.org/abs/1512.03385. It's an experimental model.
-
-    Parameters:
-    ----------
-    pretrained : bool, default False
-        Whether to load the pretrained weights for model.
-    root : str, default '~/.torch/models'
-        Location for keeping the model parameters.
-    """
-    return get_resnet(blocks=18, width_scale=0.75, model_name="resnet18_w3d4", **kwargs)
-
-
 def resnet18(**kwargs):
     """
     ResNet-18 model from 'Deep Residual Learning for Image Recognition,' https://arxiv.org/abs/1512.03385.
@@ -506,65 +344,6 @@ def resnet18(**kwargs):
     return get_resnet(blocks=18, model_name="resnet18", **kwargs)
 
 
-def resnet26(**kwargs):
-    """
-    ResNet-26 model from 'Deep Residual Learning for Image Recognition,' https://arxiv.org/abs/1512.03385.
-    It's an experimental model.
-
-    Parameters:
-    ----------
-    pretrained : bool, default False
-        Whether to load the pretrained weights for model.
-    root : str, default '~/.torch/models'
-        Location for keeping the model parameters.
-    """
-    return get_resnet(blocks=26, bottleneck=False, model_name="resnet26", **kwargs)
-
-
-def resnetbc26b(**kwargs):
-    """
-    ResNet-BC-26b model from 'Deep Residual Learning for Image Recognition,' https://arxiv.org/abs/1512.03385.
-    It's an experimental model (bottleneck compressed).
-
-    Parameters:
-    ----------
-    pretrained : bool, default False
-        Whether to load the pretrained weights for model.
-    root : str, default '~/.torch/models'
-        Location for keeping the model parameters.
-    """
-    return get_resnet(blocks=26, bottleneck=True, conv1_stride=False, model_name="resnetbc26b", **kwargs)
-
-
-def resnet34(**kwargs):
-    """
-    ResNet-34 model from 'Deep Residual Learning for Image Recognition,' https://arxiv.org/abs/1512.03385.
-
-    Parameters:
-    ----------
-    pretrained : bool, default False
-        Whether to load the pretrained weights for model.
-    root : str, default '~/.torch/models'
-        Location for keeping the model parameters.
-    """
-    return get_resnet(blocks=34, model_name="resnet34", **kwargs)
-
-
-def resnetbc38b(**kwargs):
-    """
-    ResNet-BC-38b model from 'Deep Residual Learning for Image Recognition,' https://arxiv.org/abs/1512.03385.
-    It's an experimental model (bottleneck compressed).
-
-    Parameters:
-    ----------
-    pretrained : bool, default False
-        Whether to load the pretrained weights for model.
-    root : str, default '~/.torch/models'
-        Location for keeping the model parameters.
-    """
-    return get_resnet(blocks=38, bottleneck=True, conv1_stride=False, model_name="resnetbc38b", **kwargs)
-
-
 def resnet50(**kwargs):
     """
     ResNet-50 model from 'Deep Residual Learning for Image Recognition,' https://arxiv.org/abs/1512.03385.
@@ -577,184 +356,3 @@ def resnet50(**kwargs):
         Location for keeping the model parameters.
     """
     return get_resnet(blocks=50, model_name="resnet50", **kwargs)
-
-
-def resnet50b(**kwargs):
-    """
-    ResNet-50 model with stride at the second convolution in bottleneck block from 'Deep Residual Learning for Image
-    Recognition,' https://arxiv.org/abs/1512.03385.
-
-    Parameters:
-    ----------
-    pretrained : bool, default False
-        Whether to load the pretrained weights for model.
-    root : str, default '~/.torch/models'
-        Location for keeping the model parameters.
-    """
-    return get_resnet(blocks=50, conv1_stride=False, model_name="resnet50b", **kwargs)
-
-
-def resnet101(**kwargs):
-    """
-    ResNet-101 model from 'Deep Residual Learning for Image Recognition,' https://arxiv.org/abs/1512.03385.
-
-    Parameters:
-    ----------
-    pretrained : bool, default False
-        Whether to load the pretrained weights for model.
-    root : str, default '~/.torch/models'
-        Location for keeping the model parameters.
-    """
-    return get_resnet(blocks=101, model_name="resnet101", **kwargs)
-
-
-def resnet101b(**kwargs):
-    """
-    ResNet-101 model with stride at the second convolution in bottleneck block from 'Deep Residual Learning for Image
-    Recognition,' https://arxiv.org/abs/1512.03385.
-
-    Parameters:
-    ----------
-    pretrained : bool, default False
-        Whether to load the pretrained weights for model.
-    root : str, default '~/.torch/models'
-        Location for keeping the model parameters.
-    """
-    return get_resnet(blocks=101, conv1_stride=False, model_name="resnet101b", **kwargs)
-
-
-def resnet152(**kwargs):
-    """
-    ResNet-152 model from 'Deep Residual Learning for Image Recognition,' https://arxiv.org/abs/1512.03385.
-
-    Parameters:
-    ----------
-    pretrained : bool, default False
-        Whether to load the pretrained weights for model.
-    root : str, default '~/.torch/models'
-        Location for keeping the model parameters.
-    """
-    return get_resnet(blocks=152, model_name="resnet152", **kwargs)
-
-
-def resnet152b(**kwargs):
-    """
-    ResNet-152 model with stride at the second convolution in bottleneck block from 'Deep Residual Learning for Image
-    Recognition,' https://arxiv.org/abs/1512.03385.
-
-    Parameters:
-    ----------
-    pretrained : bool, default False
-        Whether to load the pretrained weights for model.
-    root : str, default '~/.torch/models'
-        Location for keeping the model parameters.
-    """
-    return get_resnet(blocks=152, conv1_stride=False, model_name="resnet152b", **kwargs)
-
-
-def resnet200(**kwargs):
-    """
-    ResNet-200 model from 'Deep Residual Learning for Image Recognition,' https://arxiv.org/abs/1512.03385.
-    It's an experimental model.
-
-    Parameters:
-    ----------
-    pretrained : bool, default False
-        Whether to load the pretrained weights for model.
-    root : str, default '~/.torch/models'
-        Location for keeping the model parameters.
-    """
-    return get_resnet(blocks=200, model_name="resnet200", **kwargs)
-
-
-def resnet200b(**kwargs):
-    """
-    ResNet-200 model with stride at the second convolution in bottleneck block from 'Deep Residual Learning for Image
-    Recognition,' https://arxiv.org/abs/1512.03385. It's an experimental model.
-
-    Parameters:
-    ----------
-    pretrained : bool, default False
-        Whether to load the pretrained weights for model.
-    root : str, default '~/.torch/models'
-        Location for keeping the model parameters.
-    """
-    return get_resnet(blocks=200, conv1_stride=False, model_name="resnet200b", **kwargs)
-
-
-def _calc_width(net):
-    import numpy as np
-    net_params = filter(lambda p: p.requires_grad, net.parameters())
-    weight_count = 0
-    for param in net_params:
-        weight_count += np.prod(param.size())
-    return weight_count
-
-
-def _test():
-    import torch
-
-    pretrained = False
-
-    models = [
-        resnet10,
-        resnet12,
-        resnet14,
-        resnetbc14b,
-        resnet16,
-        resnet18_wd4,
-        resnet18_wd2,
-        resnet18_w3d4,
-        resnet18,
-        resnet26,
-        resnetbc26b,
-        resnet34,
-        resnetbc38b,
-        resnet50,
-        resnet50b,
-        resnet101,
-        resnet101b,
-        resnet152,
-        resnet152b,
-        resnet200,
-        resnet200b,
-    ]
-
-    for model in models:
-
-        net = model(pretrained=pretrained)
-
-        # net.train()
-        net.eval()
-        weight_count = _calc_width(net)
-        print("m={}, {}".format(model.__name__, weight_count))
-        assert (model != resnet10 or weight_count == 5418792)
-        assert (model != resnet12 or weight_count == 5492776)
-        assert (model != resnet14 or weight_count == 5788200)
-        assert (model != resnetbc14b or weight_count == 10064936)
-        assert (model != resnet16 or weight_count == 6968872)
-        assert (model != resnet18_wd4 or weight_count == 3937400)
-        assert (model != resnet18_wd2 or weight_count == 5804296)
-        assert (model != resnet18_w3d4 or weight_count == 8476056)
-        assert (model != resnet18 or weight_count == 11689512)
-        assert (model != resnet26 or weight_count == 17960232)
-        assert (model != resnetbc26b or weight_count == 15995176)
-        assert (model != resnet34 or weight_count == 21797672)
-        assert (model != resnetbc38b or weight_count == 21925416)
-        assert (model != resnet50 or weight_count == 25557032)
-        assert (model != resnet50b or weight_count == 25557032)
-        assert (model != resnet101 or weight_count == 44549160)
-        assert (model != resnet101b or weight_count == 44549160)
-        assert (model != resnet152 or weight_count == 60192808)
-        assert (model != resnet152b or weight_count == 60192808)
-        assert (model != resnet200 or weight_count == 64673832)
-        assert (model != resnet200b or weight_count == 64673832)
-
-        x = torch.randn(1, 3, 224, 224)
-        y = net(x)
-        y.sum().backward()
-        assert (tuple(y.size()) == (1, 1000))
-
-
-if __name__ == "__main__":
-    _test()

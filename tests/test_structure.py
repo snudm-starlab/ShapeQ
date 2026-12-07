@@ -1,84 +1,33 @@
-"""Static regression checks for the standalone ShapeQ variant."""
+"""Verify the all-class generation settings and label schedule."""
 
-import ast
 from pathlib import Path
+import sys
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
+
+import torch
+
+SRC = Path(__file__).resolve().parents[1] / 'src'
+with patch.object(sys, 'path', [str(SRC), *sys.path]):
+    from shapeq import parse_args
+    from shapeq_generator_config import PROFILES
+    from shapeq_generator_core import ShapeQGenerator
 
 
-ROOT = Path(__file__).resolve().parents[1]
-SRC = ROOT / 'src'
-ADAPTIVE = SRC / 'shapeq_adaptive'
-GENERATOR_SOURCES = [
-    SRC / 'shapeq.py',
-    SRC / 'shapeq_generator_core.py',
-    SRC / 'shapeq_generator_config.py',
-    *ADAPTIVE.glob('*.py'),
-]
+class SynthesisTest(unittest.TestCase):
+    def test_schedule_covers_every_class_with_exact_counts(self):
+        args = parse_args(['--dataset', 'imagenet', '--images_per_class', '2', '--batch_size', '31'])
+        generator = SimpleNamespace(args=args, profile=PROFILES[args.dataset])
 
+        labels = ShapeQGenerator._create_labels(generator)
 
-def parsed(path):
-    return ast.parse(path.read_text(encoding='utf-8'), filename=str(path))
+        self.assertEqual(labels.shape, (2000,))
+        self.assertEqual(torch.bincount(labels).tolist(), [2] * 1000)
+        self.assertTrue(torch.equal(labels, ShapeQGenerator._create_labels(generator)))
 
-
-class StructureTest(unittest.TestCase):
-    def test_generator_sources_parse(self):
-        for path in GENERATOR_SOURCES:
-            with self.subTest(path=path.name):
-                parsed(path)
-
-    def test_cam_erasing_requires_opt_in(self):
-        tree = parsed(ADAPTIVE / 'cli.py')
-        option = next(
-            node for node in ast.walk(tree)
-            if isinstance(node, ast.Call)
-            and any(isinstance(arg, ast.Constant)
-                    and arg.value == '--use_cam_erasing' for arg in node.args)
-        )
-        settings = {keyword.arg: ast.literal_eval(keyword.value)
-                    for keyword in option.keywords}
-        self.assertEqual(settings['action'], 'store_true')
-        self.assertFalse(settings.get('default', False))
-
-    def test_private_method_calls_resolve(self):
-        defined = set()
-        called = set()
-        for path in GENERATOR_SOURCES:
-            tree = parsed(path)
-            defined.update(
-                node.name for node in ast.walk(tree)
-                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-            )
-            called.update(
-                node.func.attr for node in ast.walk(tree)
-                if (isinstance(node, ast.Call)
-                    and isinstance(node.func, ast.Attribute)
-                    and isinstance(node.func.value, ast.Name)
-                    and node.func.value.id == 'self'
-                    and node.func.attr.startswith('_'))
-            )
-        self.assertEqual(sorted(called - defined), [])
-
-    def test_step_artifact_constructor_matches_dataclass(self):
-        step_output = parsed(ADAPTIVE / 'step_output.py')
-        optimization = parsed(ADAPTIVE / 'optimization.py')
-        artifact_class = next(
-            node for node in step_output.body
-            if isinstance(node, ast.ClassDef) and node.name == 'StepArtifacts'
-        )
-        fields = {
-            node.target.id for node in artifact_class.body
-            if (isinstance(node, ast.AnnAssign)
-                and isinstance(node.target, ast.Name))
-        }
-        constructor = next(
-            node for node in ast.walk(optimization)
-            if (isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Name)
-                and node.func.id == 'StepArtifacts')
-        )
-        keywords = {keyword.arg for keyword in constructor.keywords}
-        self.assertEqual(keywords, fields)
-
-
-if __name__ == '__main__':
-    unittest.main()
+    def test_dataset_selects_the_teacher_and_stage_defaults(self):
+        args = parse_args(['--dataset', 'cifar10', '--images_per_class', '1'])
+        self.assertEqual(args.model_name, 'resnet20_cifar10')
+        self.assertEqual(args.resolutions, (12, 20, 32))
+        self.assertEqual(args.iters_per_stage, (1500, 1500, 2500))

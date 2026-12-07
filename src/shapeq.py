@@ -1,186 +1,78 @@
-"""ShapeQ synthetic-data generator with optional CAM-guided erasing.
+"""Generate a class-balanced synthetic image set with ShapeQ."""
 
-CoarseToFineGenerator에 CAM 제약과 controlled local-shape objective를
-추가한다. 공통 생성 인자는 shapeq_generator_config에서 가져온다.
+import argparse
+from pathlib import Path
 
-사용 예:
-    python shapeq.py \
-        --model_name resnet18 --dataset imagenet --target_class 281 \
-        --resolutions 84,140,224 --iters_per_stage 1500,1500,2000 \
-        --batch_size 8 --total_images 8 --seed 0 \
-        --use_shape_shuffle --save_cam_vis \
-        --output_dir ./outputs/shapeq/resnet18_cls281_seed0
-"""
-import torch
-
-from shapeq_generator_core import CoarseToFineGenerator
-from shapeq_adaptive.cam_control import CamControlMixin
-from shapeq_adaptive.cli import run
-from shapeq_adaptive.common import AdaptiveCommonMixin
-from shapeq_adaptive.crop_consistency import CropConsistencyMixin
-from shapeq_adaptive.diagnostics import Stage3DiagnosticsMixin
-from shapeq_adaptive.edge import EdgeObjectiveMixin
-from shapeq_adaptive.erasing import AdaptiveErasingMixin
-from shapeq_adaptive.history import AdaptiveHistoryMixin
-from shapeq_adaptive.optimization import OptimizationLoopMixin
-from shapeq_adaptive.shape_views import ShapeViewMixin
-from shapeq_adaptive.soft_cam import SoftCamMixin
-from shapeq_adaptive.step_output import StepOutputMixin
-from shapeq_adaptive.visualization import AdaptiveVisualizationMixin
+from shapeq_generator_config import PROFILES
 
 
-class ShapeQGenerator(
-        AdaptiveCommonMixin,
-        CamControlMixin,
-        ShapeViewMixin,
-        SoftCamMixin,
-        Stage3DiagnosticsMixin,
-        EdgeObjectiveMixin,
-        AdaptiveErasingMixin,
-        CropConsistencyMixin,
-        OptimizationLoopMixin,
-        StepOutputMixin,
-        AdaptiveVisualizationMixin,
-        AdaptiveHistoryMixin,
-        CoarseToFineGenerator):
-    """Shape scheduling과 CAM band loss를 적용한 생성기."""
+def positive_int(value):
+    number = int(value)
+    if number <= 0:
+        raise argparse.ArgumentTypeError('expected a positive integer')
+    return number
 
 
-    def __init__(self, args):
-        super().__init__(args)
-        self._erase_jitter_gen = None
-        self._last_erased_image = None
-        self._last_erase_mask = None
-        if getattr(args, 'cam_phase_auto_stop', False):
-            if int(args.cam_area_min_stage) >= len(self.stages):
-                raise ValueError(
-                    '--cam_area_min_stage must select an existing grow stage')
-            stop_min_stage = int(args.cam_phase_stop_min_stage)
-            if stop_min_stage >= len(self.stages):
-                raise ValueError(
-                    '--cam_phase_stop_min_stage must select an existing stage')
-        self._balanced_label_schedule = None
-        self._last_shape_active = 0
-        self._last_shape_margin = 0.0
-        self._last_shape_satisfied_ratio = 0.0
-        self._last_shape_selected_patches = 0.0
-        self._last_shape_selected_patches_min = 0
-        self._last_shape_selected_patches_max = 0
-        self._last_shape_shuffled_image = None
-        self._last_shape_foreground_mask = None
-        self._last_shape_lowpass_image = None
-        self._last_shape_lowpass_size = 0
-        self._last_shape_positive_margin = 0.0
-        self._last_shape_negative_margin = 0.0
-        self._last_shape_positive_satisfied_ratio = 0.0
-        self._last_shape_negative_satisfied_ratio = 0.0
-        self._last_shape_transform = 'none'
-        self._last_shape_part_image = None
-        self._last_shape_whole_margin = 0.0
-        self._last_shape_part_margin = 0.0
-        self._last_shape_broken_margin = 0.0
-        self._last_shape_part_gap = 0.0
-        self._last_shape_broken_gap = 0.0
-        self._last_shape_part_satisfied_ratio = 0.0
-        self._last_shape_broken_satisfied_ratio = 0.0
-        self._last_crop_consistency_active = 0
-        self._last_crop_consistency_agreement = 0.0
-        self._last_crop_consistency_target_acc = 0.0
-        self._reset_cam_anchor_state()
-        self._reset_soft_cam_state()
-        self._reset_cam_phase_state()
-        self._reset_stage3_peak_state()
+def stage_values(value):
+    try:
+        return tuple(positive_int(item) for item in value.split(','))
+    except (ValueError, argparse.ArgumentTypeError) as error:
+        raise argparse.ArgumentTypeError('expected comma-separated positive integers') from error
 
 
-    def _reset_stage3_peak_state(self):
-        """Metric-only stage3 peak 진단을 미측정 상태로 초기화한다."""
-        self._last_stage3_peak_measured = 0
-        self._last_stage3_peak_count = float('nan')
-        self._last_stage3_second_peak_ratio = float('nan')
-        self._last_stage3_secondary_distance = float('nan')
-        self._last_stage3_multi_peak_ratio = float('nan')
-        self._last_stage3_gradcam_height = 0
-        self._last_stage3_gradcam_width = 0
-        self._last_stage3_residual_metrics = None
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--dataset', choices=PROFILES, default='imagenet')
+    parser.add_argument('--model_name', help='teacher architecture for the selected dataset')
+    parser.add_argument('--teacher_checkpoint', type=Path, help='path to local teacher weights')
+    parser.add_argument('--images_per_class', type=positive_int, required=True,
+                        help='number of images to generate for every class')
+    parser.add_argument('--batch_size', type=positive_int, default=20,
+                        help='maximum images optimized together (default: 20)')
+    parser.add_argument('--resolutions', type=stage_values, help='latent resolutions for each stage')
+    parser.add_argument('--iters_per_stage', type=stage_values, help='optimization steps for each stage')
+    parser.add_argument('--seed', type=int, default=0, help='random seed (default: 0)')
+    parser.add_argument('--output_dir', type=Path, default=Path('outputs/shapeq'),
+                        help='run directory for final PNGs (default: outputs/shapeq)')
+    args = parser.parse_args(argv)
 
-
-    def optimize(self, batch_idx=0):
-        # 같은 generator 인스턴스로 여러 batch를 생성하므로 이전 batch의
-        # anchor가 다음 batch에 재사용되지 않도록 명시적으로 초기화한다.
-        self._reset_cam_anchor_state()
-        self._reset_soft_cam_state()
-        self._reset_cam_phase_state()
-        self._reset_stage3_peak_state()
-        self._stage3_residual_records = []
-        history = super().optimize(batch_idx=batch_idx)
-        if getattr(self.args, 'cam_phase_auto_stop', False):
-            if self._cam_refinement_active:
-                print("  [CAM Phase] refinement 전환 완료")
-            elif self._cam_refinement_pending is not None:
-                print(
-                    "  [CAM Phase] 안정 조건은 마지막 iteration에 충족됐지만 "
-                    "refinement iteration이 남지 않았습니다."
-                )
-            else:
-                print(
-                    "  [CAM Phase] 안정 조건 미충족: CAM constraints를 "
-                    "끝까지 유지했습니다. "
-                    f"last_window={self._last_cam_phase_window_count}/"
-                    f"{self.args.cam_phase_stability_window}, "
-                    f"area_loss={self._last_cam_phase_window_area_loss:.6f}, "
-                    f"in_band={self._last_cam_phase_window_in_band:.3f}, "
-                    f"onehot={self._last_cam_phase_window_onehot:.6f}, "
-                    f"lcc={self._last_cam_phase_window_lcc:.3f}"
-                )
-        return history
-
-    def _create_labels(self, batch_idx):
-        """Return a deterministic, globally balanced label batch when enabled."""
-        args = self.args
-        if args.target_class >= 0 or not getattr(args, 'balanced_labels', False):
-            return super()._create_labels(batch_idx)
-
-        if args.total_images % args.batch_size != 0:
-            raise ValueError(
-                '--balanced_labels currently requires total_images to be '
-                'divisible by batch_size so no padded images are saved: '
-                f'{args.total_images} % {args.batch_size} != 0')
-
-        if self._balanced_label_schedule is None:
-            total = int(args.total_images)
-            classes = int(args.num_classes)
-            seed = int(args.seed) if args.seed is not None else 0
-
-            # Every class receives floor(total/classes) images and only
-            # total%classes classes receive one extra image. Rotate which
-            # classes receive the extra image, then shuffle sample order so
-            # each optimization batch contains a broad class mixture.
-            class_offset = seed % classes
-            schedule = (torch.arange(total, dtype=torch.long)
-                        + class_offset) % classes
-            schedule_generator = torch.Generator(device='cpu')
-            schedule_generator.manual_seed(seed + 20011)
-            permutation = torch.randperm(total, generator=schedule_generator)
-            self._balanced_label_schedule = schedule[permutation]
-
-            counts = torch.bincount(
-                self._balanced_label_schedule, minlength=classes)
-            print(
-                f"  [Balanced Labels] total={total}, classes={classes}, "
-                f"per_class={int(counts.min())}-{int(counts.max())}, "
-                f"missing={int((counts == 0).sum())}, seed={seed}")
-
-        start = batch_idx * args.batch_size
-        end = start + args.batch_size
-        if end > self._balanced_label_schedule.numel():
-            raise IndexError(
-                f'balanced label slice [{start}:{end}] exceeds schedule size '
-                f'{self._balanced_label_schedule.numel()}')
-        return self._balanced_label_schedule[start:end].to(self.device)
+    profile = PROFILES[args.dataset]
+    args.model_name = args.model_name or profile.models[0]
+    if args.model_name not in profile.models:
+        parser.error(f'{args.dataset} supports these teachers: {", ".join(profile.models)}')
+    if args.seed < 0:
+        parser.error('--seed must be nonnegative')
+    args.resolutions = args.resolutions or profile.resolutions
+    args.iters_per_stage = args.iters_per_stage or profile.iterations
+    if len(args.resolutions) < 2 or len(args.resolutions) != len(args.iters_per_stage):
+        parser.error('provide at least two stages with one iteration count per resolution')
+    if args.resolutions[0] < 2 or any(
+            left >= right for left, right in zip(args.resolutions, args.resolutions[1:])):
+        parser.error('--resolutions must be strictly increasing and start at 2 or greater')
+    if args.resolutions[-1] != profile.resolutions[-1]:
+        parser.error(f'the final latent resolution must be {profile.resolutions[-1]} for {args.dataset}')
+    return args
 
 
 def main():
-    run(ShapeQGenerator)
+    args = parse_args()
+    from shapeq_generator_core import ShapeQGenerator
+
+    generator = ShapeQGenerator(args)
+    total = generator.profile.num_classes * args.images_per_class
+    batches = (total + args.batch_size - 1) // args.batch_size
+    final_dir = args.output_dir / 'final'
+    try:
+        final_dir.mkdir(parents=True)
+    except FileExistsError:
+        raise SystemExit(f'Output directory already exists: {final_dir}. Choose a new --output_dir.')
+
+    print(f'Generating {total} images across {generator.profile.num_classes} classes '
+          f'with {args.model_name} on {generator.device}')
+    for batch_idx in range(batches):
+        print(f'Batch {batch_idx + 1}/{batches}', flush=True)
+        generator.generate_batch(batch_idx, final_dir)
+    print(f'Saved {total} images to {final_dir}')
 
 
 if __name__ == '__main__':

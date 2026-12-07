@@ -251,11 +251,3 @@ def resnet34_get_model(checkpoint_path='./checkpoints/resnet34.pth',
     net = net.to(device)
 
     return net
-
-if __name__ == '__main__':
-    model = resnet34_get_model()
-    model_device = next(model.parameters()).device
-    dummy = torch.randn(1, 3, 32, 32, device=model_device)
-
-    out = model(dummy)
-    print(f"Inference OK! {out.shape}")
